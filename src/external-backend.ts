@@ -23,6 +23,7 @@ interface State {
   state: "absent" | "running" | "exited";
   hostId?: string;
   mcpConfigured?: boolean;
+  relayURL?: string;
 }
 
 export class ExternalBackend implements TerminalBackend {
@@ -100,6 +101,9 @@ export class ExternalBackend implements TerminalBackend {
     return {
       running: initial.state === "running",
       mcpConfigured: initial.mcpConfigured,
+      relayURL: initial.relayURL && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/[a-f0-9]{48}$/.test(initial.relayURL) ? initial.relayURL : undefined,
+      relaySocket: initial.relayURL ? join(dirname(this.socket), `mcp-${initial.generation}.sock`) : undefined,
+      async bindMcp(names) { await invoke("mcp", { names: [...names].sort() }); },
       channelDirectory: join(dirname(this.socket), "mod"),
       async start({ cwd, argv, env }) {
         const result = await invoke("start", {

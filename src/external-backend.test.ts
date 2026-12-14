@@ -52,3 +52,24 @@ test("rejects an insecure socket or unauthorized claim", async () => {
   await expect(new ExternalBackend(path, provider.owner).claim("session")).rejects.toThrow("account-private");
   expect(provider.claimed).toBe(false);
 });
+
+test("reclaim keeps the relay URL but binds MCP routes to the new generation", async () => {
+  provider.relayURL = `http://127.0.0.1:12345/${"a".repeat(48)}`;
+  const backend = new ExternalBackend(path, provider.owner);
+  const first = await backend.claim("session");
+  expect(first.relayURL).toBe(provider.relayURL);
+  expect(first.relaySocket).toBe(join(dir, "mcp-1.sock"));
+  await first.bindMcp!(["beta", "alpha"]);
+  await first.start({ cwd: dir, argv: ["claude"], env: {} });
+  await first.release();
+  const next = await backend.claim("session");
+  expect(next.running).toBe(true);
+  expect(next.relayURL).toBe(first.relayURL);
+  expect(next.relaySocket).toBe(join(dir, "mcp-2.sock"));
+  await expect(first.bindMcp!(["alpha"])).rejects.toThrow("stale");
+  await next.bindMcp!(["beta", "alpha"]);
+  expect(provider.calls.at(-1)).toMatchObject({
+    method: "host/mcp",
+    params: { generation: 2, names: ["alpha", "beta"] },
+  });
+});

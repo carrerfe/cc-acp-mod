@@ -51,7 +51,7 @@ export async function launchHostSession(opts: {
   env?: NodeJS.ProcessEnv;
   disallowedTools?: string[];
   mcpServers?: Record<string, HostMcpServer>;
-  prepareMcp?: (port?: number) => Promise<{ servers: Record<string, HostMcpServer>; port: number }>;
+  prepareMcp?: (port?: number, relayURL?: string, relaySocket?: string) => Promise<{ servers: Record<string, HostMcpServer>; port: number }>;
   hasMcp?: boolean;
   resume?: boolean;
   forkFrom?: string;
@@ -83,11 +83,15 @@ export async function launchHostSession(opts: {
     const wantsMcp = opts.hasMcp || Object.keys(opts.mcpServers ?? {}).length > 0;
     const reclaimPort = terminal.running && env.CC_ACP_STABLE_MCP === "1" ? terminal.mcpPort : undefined;
     if (terminal.running && (terminal.mcpConfigured !== false || wantsMcp)
-        && (!reclaimPort || !wantsMcp || !opts.prepareMcp)) {
+        && ((!reclaimPort && !terminal.relayURL) || !wantsMcp || !opts.prepareMcp)) {
       throw new Error("Live reclaim with MCP is not supported; close the host before resuming");
     }
     await channel.listen();
-    const mcp = await opts.prepareMcp?.(reclaimPort);
+    const mcp = await opts.prepareMcp?.(reclaimPort, terminal.relayURL, terminal.relaySocket);
+    if (wantsMcp && terminal.relayURL) {
+      if (!mcp || !terminal.bindMcp || !terminal.relaySocket) throw new Error("Missing MCP relay binding");
+      await terminal.bindMcp(Object.keys(mcp.servers));
+    }
 
     const argv = [executable, "--plugin-dir", MOD_DIR, ...sessionArgs(opts)];
     argv.push("--permission-mode", modes.initialMode);

@@ -13,11 +13,12 @@ Additional parameters by method:
 
 | Method | Parameters and result |
 | --- | --- |
-| `host/claim` | Returns `version`, `generation`, `state` (`absent`, `running`, or `exited`), and the current `hostId` when running. `mcpConfigured: false` must be explicit for a live non-MCP reclaim. |
+| `host/claim` | Returns `version`, `generation`, `state` (`absent`, `running`, or `exited`), and the current `hostId` when running. `mcpConfigured: false` must be explicit for a live non-MCP reclaim. A provider with an MCP relay may return `relayURL`. |
 | `host/start` | `generation`, `executable`, `argv` (excluding executable), `cwd`, filtered `env`, `cols`, `rows`; returns `hostId`. |
 | `host/status` | `generation`, `hostId`; returns `state`. |
 | `host/write` | `generation`, `hostId`, `data` (base64); acknowledges the raw write. |
 | `host/stop` | `generation`, `hostId`; waits for writer exit. |
+| `host/mcp` | `generation`, sorted `names`; binds the provider's stable loopback relay to the adapter's generation-specific Unix socket. |
 | `host/release` | `generation` and `hostId` if known; preserves the host. |
 
 Complete replies use HTTP 200. RPC codes `-32001` through `-32006` are busy,
@@ -45,9 +46,15 @@ Reclaim with MCP is refused by default. The lab-only
 `CC_ACP_STABLE_MCP=1` enables the tmux path: the adapter binds its session's
 original loopback port or fails instead of substituting a new one. There is
 no listener while the adapter is dead; the unchanged Claude CLI can reach
-the replacement once it has reclaimed. Supply the same MCP names on
-reclaim. The external provider does not enable MCP reclaim and will need a
-supervised relay or another way to reserve the endpoint.
+the replacement once it has reclaimed. Supply the same MCP names on reclaim.
+
+External providers can opt in by returning a stable relay URL in the form
+`http://127.0.0.1:<port>/<48 lowercase hex digits>`. The adapter listens on
+`mcp-<generation>.sock` beside the provider socket, registers the client
+routes there, then calls `host/mcp` with the sorted route names. The
+provider owns the stable URL and must fence stale generations and reject
+route changes on a live host. Without that relay, live external MCP
+reclaim is refused.
 
 On an approved isolated subscription lab, with paid fallback disabled and
 the private tmux wrapper on `PATH`, run

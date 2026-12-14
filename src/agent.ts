@@ -32,7 +32,7 @@ export type HostLauncher = (opts: {
   onEvent: (event: ModEvent, mode: ModeTracker) => void;
   onDisplaced?: () => void;
   backend?: TerminalBackend;
-  prepareMcp?: (port?: number) => Promise<{ servers: Record<string, HostMcpServer>; port: number }>;
+  prepareMcp?: (port?: number, relayURL?: string, relaySocket?: string) => Promise<{ servers: Record<string, HostMcpServer>; port: number }>;
   hasMcp?: boolean;
 }) => Promise<Pick<HostSession, "sessionId" | "modes" | "mode"> & Partial<Pick<HostSession, "steering" | "terminal">> & { channel: Pick<HostSession["channel"], "send" | "close"> & Partial<Pick<HostSession["channel"], "answerPermission">> }>;
 
@@ -275,10 +275,10 @@ export class CcAcpAgent {
       additionalDirectories,
       env,
       hasMcp: clientServers.length > 0,
-      prepareMcp: async (reclaimPort) => {
+      prepareMcp: async (reclaimPort, relayURL, relaySocket) => {
         if (!clientServers.length) return { port: 0, servers: {} };
-        const port = await mcpProxy.start(reclaimPort);
-        const servers = mcpProxy.register(sessionId, clientServers.map((s) => s.name));
+        const port = await mcpProxy.start(reclaimPort, relaySocket);
+        const servers = mcpProxy.register(sessionId, clientServers.map((s) => s.name), relayURL);
         mcpProxy.setClient(sessionId, clientServers);
         return { port, servers };
       },

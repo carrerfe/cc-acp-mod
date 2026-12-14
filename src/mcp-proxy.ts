@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
+import { chmod, unlink } from "node:fs/promises";
 import { text } from "node:stream/consumers";
 import type * as acp from "@agentclientprotocol/sdk";
 
@@ -183,25 +184,29 @@ class SseBridge extends BaseBridge {
 export class McpProxy {
   private server?: Server;
   private port = 0;
+  private socket?: string;
   private readonly endpoints = new Map<string, Endpoint>();
 
-  async start(port = 0): Promise<number> {
+  async start(port = 0, socket?: string): Promise<number> {
     if (this.server) return this.port;
     const server = createServer((req, res) => void this.handle(req, res));
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(port, "127.0.0.1", resolve);
+      if (socket) server.listen(socket, resolve);
+      else server.listen(port, "127.0.0.1", resolve);
     });
     this.server = server;
-    this.port = (server.address() as { port: number }).port;
+    this.socket = socket;
+    if (socket) await chmod(socket, 0o600);
+    this.port = socket ? 0 : (server.address() as { port: number }).port;
     return this.port;
   }
 
-  register(sessionId: string, names: string[]): Record<string, HostMcpServer> {
-    const config: Record<string, HostMcpServer> = {};
+  register(sessionId: string, names: string[], relayURL = `http://127.0.0.1:${this.port}`): Record<string, HostMcpServer> {
+    const config: Record<string, HostMcpServer> = Object.create(null);
     for (const name of names) {
       this.endpoints.set(key(sessionId, name), { upstream: null, aborts: new Set() });
-      config[name] = { type: "http", url: `http://127.0.0.1:${this.port}/${encodeURIComponent(sessionId)}/${encodeURIComponent(name)}` };
+      config[name] = { type: "http", url: `${relayURL}/${encodeURIComponent(sessionId)}/${encodeURIComponent(name)}` };
     }
     return config;
   }
@@ -234,6 +239,7 @@ export class McpProxy {
     if (!server) return;
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (this.socket) await unlink(this.socket).catch(() => {});
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

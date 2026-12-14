@@ -9,6 +9,9 @@ export interface TerminalClaim {
   readonly mcpConfigured?: boolean;
   readonly mcpPort?: number;
   readonly channelDirectory?: string;
+  readonly relayURL?: string;
+  readonly relaySocket?: string;
+  bindMcp?(names: string[]): Promise<void>;
   start(opts: TerminalStart): Promise<void>;
   stop(): Promise<void>;
   release(): Promise<void>;

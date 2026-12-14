@@ -8,6 +8,7 @@ export class FakeProvider {
   running = false;
   claimed = false;
   generation = 0;
+  relayURL?: string;
   private server?: Server;
 
   async listen(path: string): Promise<void> {
@@ -24,7 +25,7 @@ export class FakeProvider {
         this.generation++;
         return send({ result: {
           version: 1, generation: this.generation, state: this.running ? "running" : "absent",
-          hostId: this.running ? "instance-1" : undefined, mcpConfigured: false,
+          hostId: this.running ? "instance-1" : undefined, mcpConfigured: false, relayURL: this.relayURL,
         } });
       }
       if (!this.claimed || rpc.params.generation !== this.generation) return error(-32002);
@@ -41,6 +42,8 @@ export class FakeProvider {
           break;
         case "host/release":
           this.claimed = false;
+          break;
+        case "host/mcp":
           break;
         default:
           return error(-32601);
