@@ -11,9 +11,11 @@ const hostModes = () => {
   return { modes, mode: new ModeTracker(modes.initialMode) };
 };
 
-function harness(startupStatus?: () => Promise<{ state: string; startupIssue?: string }>) {
+function harness(startupStatus?: () => Promise<{ state: string; startupIssue?: string }>,
+                 requestPermission?: ConstructorParameters<typeof CcAcpAgent>[0]["requestPermission"]) {
   const sent: Command[] = [];
   const updates: unknown[] = [];
+  const answers: string[] = [];
   const modes = resolveModes([], {}, false);
   const mode = new ModeTracker(modes.initialMode);
   let emit!: (e: ModEvent) => void;
@@ -39,12 +41,13 @@ function harness(startupStatus?: () => Promise<{ state: string; startupIssue?: s
           sent.push(c);
         },
         close: async () => {},
+        answerPermission: (_id, decision) => { answers.push(decision); },
       },
     };
   };
   const probeReports: string[] = [];
-  const agent = new CcAcpAgent({ sessionUpdate: async (u) => void updates.push(u.update) }, "0", launch);
-  return { agent, sent, updates, probeReports, terminal, emit: (e: ModEvent) => emit(e) };
+  const agent = new CcAcpAgent({ sessionUpdate: async (u) => void updates.push(u.update), requestPermission }, "0", launch);
+  return { agent, sent, updates, answers, probeReports, terminal, emit: (e: ModEvent) => emit(e) };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -60,18 +63,28 @@ test("session/cancel aborts the running turn and the prompt resolves cancelled",
   expect(await p).toEqual({ stopReason: "cancelled" });
 });
 
-test("a terminal-only permission dialog stops the external host without approval", async () => {
+test("allow-with-updates does not stop a running host with a stale dialog classification", async () => {
   vi.useFakeTimers();
-  const h = harness(async () => ({ state: "running", startupIssue: "interactive-dialog" }));
+  let approve!: () => void;
+  const h = harness(async () => ({ state: "running", startupIssue: "interactive-dialog" }),
+    () => new Promise((resolve) => {
+      approve = () => resolve({ outcome: { outcome: "selected", optionId: "allow-with-updates" } });
+    }));
   try {
     const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-    const failure = expect(h.agent.prompt(promptOf(sessionId, "a"))).rejects.toThrow("terminal-only dialog");
-    h.emit({ type: "tool_started", tool: "Bash", toolUseId: "pending-dialog", input: {} });
+    const result = expect(h.agent.prompt(promptOf(sessionId, "a"))).resolves.toEqual({ stopReason: "end_turn" });
+    h.emit({ type: "tool_started", tool: "Bash", toolUseId: "bash", input: {} });
+    h.emit({ type: "permission_request", requestId: "hook:fixture", toolUseId: "bash", tool: "Bash", input: {} });
     await vi.advanceTimersByTimeAsync(500);
-    await failure;
-    expect(h.terminal.stop).toHaveBeenCalledOnce();
+    expect(h.answers).toEqual([]);
+    approve();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.answers).toEqual(["allow_with_updates"]);
+    expect(h.terminal.stop).not.toHaveBeenCalled();
     expect(h.terminal.enter).not.toHaveBeenCalled();
-    await expect(h.agent.prompt(promptOf(sessionId, "b"))).rejects.toThrow("Restart");
+    h.emit({ type: "tool_finished", toolUseId: "bash", isError: false });
+    h.emit({ type: "turn_completed", reason: "answer" });
+    await result;
   } finally {
     await h.agent.close();
     vi.useRealTimers();

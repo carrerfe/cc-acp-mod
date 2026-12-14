@@ -62,10 +62,13 @@ hook reports permission mode only for the configured Read probe.
 
 The Adapter tries normal cancellation first. If the turn has not settled
 after three seconds, it stops the claimed host and tells the Client that a
-restart is required. Recognized terminal-only dialogs and a ten-minute turn
-with no progress also stop the host; time waiting on a Client permission
-does not count. No terminal prompt is answered by sending arbitrary keys,
-and queued input is not sent to a stopped host.
+restart is required. During a turn, PTY dialog classifications are diagnostic
+hints only: they can outlive the rendered dialog or match ordinary output.
+The Adapter fails an active turn if the provider confirms the host exited,
+but does not stop a running host based on a text match or silence. Use the
+Client's Stop action if a terminal-only interaction cannot be resolved.
+No terminal prompt is auto-approved and queued input is not sent to a
+stopped host.
 
 ## MCP reclaim
 
