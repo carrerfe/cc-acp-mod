@@ -15,7 +15,7 @@ Additional parameters by method:
 | --- | --- |
 | `host/claim` | Returns `version`, `generation`, `state` (`absent`, `running`, or `exited`), and the current `hostId` when running. `mcpConfigured: false` must be explicit for a live non-MCP reclaim. A provider with an MCP relay may return `relayURL`. |
 | `host/start` | `generation`, `executable`, `argv` (excluding executable), `cwd`, filtered `env`, `cols`, `rows`; returns `hostId`. |
-| `host/status` | `generation`, `hostId`; returns `state`. |
+| `host/status` | `generation`, `hostId`; returns `state` and optionally `startupIssue` (`mcp-approval` or `missing-session`) for a recognized startup blocker. |
 | `host/write` | `generation`, `hostId`, `data` (base64); acknowledges the raw write. |
 | `host/stop` | `generation`, `hostId`; waits for writer exit. |
 | `host/mcp` | `generation`, sorted `names`; binds the provider's stable loopback relay to the adapter's generation-specific Unix socket. |
@@ -39,6 +39,18 @@ conditions before reap. No generic write or lifecycle RPC goes to the Mod.
 The tmux backend implements the equivalent callbacks using a per-instance
 option and exact tmux target. External model confirmations do not send blind
 Enter.
+
+## Reopening a stopped session
+
+When reopening an external session, the Adapter uses `--resume` if a
+transcript exists. If it can verify there is no transcript, it starts
+Claude Code with `--session-id` and the original UUID. If the lookup
+fails, it reports the error rather than assuming the session is empty.
+Live reclaim does not relaunch the CLI.
+
+If the provider reports a startup blocker before the Mod connects, the
+Adapter reports it to the Client. It never approves an MCP startup
+dialog automatically.
 
 ## MCP reclaim
 

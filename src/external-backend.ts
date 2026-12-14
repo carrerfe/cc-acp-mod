@@ -104,6 +104,9 @@ export class ExternalBackend implements TerminalBackend {
       relayURL: initial.relayURL && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/[a-f0-9]{48}$/.test(initial.relayURL) ? initial.relayURL : undefined,
       relaySocket: initial.relayURL ? join(dirname(this.socket), `mcp-${initial.generation}.sock`) : undefined,
       async bindMcp(names) { await invoke("mcp", { names: [...names].sort() }); },
+      async startupStatus() {
+        return await invoke("status") as { state: string; startupIssue?: string };
+      },
       channelDirectory: join(dirname(this.socket), "mod"),
       async start({ cwd, argv, env }) {
         const result = await invoke("start", {

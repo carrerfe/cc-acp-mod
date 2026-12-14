@@ -9,3 +9,8 @@ The package does not include a provider.
 
 The provider RPC contract is documented in [External terminal backend](../terminal-backend.md).
 MCP endpoint continuity is a separate capability (ADR-0007).
+
+If a stopped external session was never persisted by Claude Code, reopen
+it with its original UUID rather than asking Claude Code to resume a
+missing transcript. A failed history lookup is not proof of absence.
+Report recognized startup blockers without interacting with approval dialogs.
