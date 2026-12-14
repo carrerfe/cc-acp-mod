@@ -8,17 +8,24 @@ type Update = acp.SessionNotification["update"];
 
 const HIDDEN_MARKERS = /<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/\1>/g;
 
-export async function findTranscript(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+export async function findTranscript(sessionId: string, env: NodeJS.ProcessEnv = process.env, strict = false): Promise<string | undefined> {
   const root = claudeProjectsDir(env);
   let projects: string[];
   try {
     projects = await readdir(root);
-  } catch {
+  } catch (err) {
+    if (strict && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return undefined;
   }
   for (const project of projects) {
     const file = join(root, project, `${sessionId}.jsonl`);
-    if (await stat(file).then((s) => s.isFile(), () => false)) return file;
+    if (await stat(file).then((s) => {
+      if (strict && !s.isFile()) throw new Error("Unexpected Claude session transcript type");
+      return s.isFile();
+    }, (err: NodeJS.ErrnoException) => {
+      if (strict && err.code !== "ENOENT" && err.code !== "ENOTDIR") throw err;
+      return false;
+    })) return file;
   }
   return undefined;
 }
