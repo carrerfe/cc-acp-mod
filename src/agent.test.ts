@@ -66,6 +66,7 @@ test("a terminal-only permission dialog stops the external host without approval
   try {
     const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
     const failure = expect(h.agent.prompt(promptOf(sessionId, "a"))).rejects.toThrow("terminal-only dialog");
+    h.emit({ type: "tool_started", tool: "Bash", toolUseId: "pending-dialog", input: {} });
     await vi.advanceTimersByTimeAsync(500);
     await failure;
     expect(h.terminal.stop).toHaveBeenCalledOnce();
@@ -83,6 +84,7 @@ test("external Stop fences an unresponsive host and does not send its queued tur
   try {
     const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
     const first = h.agent.prompt(promptOf(sessionId, "a"));
+    h.emit({ type: "tool_started", tool: "Bash", toolUseId: "pending-tool", input: {} });
     const queued = expect(h.agent.prompt(promptOf(sessionId, "b"))).rejects.toThrow("Restart");
     await h.agent.cancel({ sessionId });
     await h.agent.cancel({ sessionId });
@@ -91,6 +93,7 @@ test("external Stop fences an unresponsive host and does not send its queued tur
     await queued;
     expect(h.sent).toEqual([{ type: "prompt", text: "a" }, { type: "cancel" }]);
     expect(h.terminal.stop).toHaveBeenCalledOnce();
+    expect(h.updates).toContainEqual({ sessionUpdate: "tool_call_update", toolCallId: "pending-tool", status: "failed" });
   } finally {
     await h.agent.close();
     vi.useRealTimers();

@@ -423,7 +423,7 @@ export class CcAcpAgent {
   async prompt(params: acp.PromptRequest, signal?: AbortSignal): Promise<acp.PromptResponse> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
-    if (session.stopping) throw acp.RequestError.internalError(undefined, "Claude host stopped or blocked. Restart this chat before sending another prompt.");
+    if (session.stopping) throw acp.RequestError.internalError({ errorKind: "cli_host_needs_restart" }, "Claude host stopped or blocked. Restart this chat before sending another prompt.");
     const converted = promptText(params.prompt, session.attachments);
     const text = typeof converted === "string" && !session.intake ? converted : await this.afterIntake(session, converted);
     return await new Promise<PromptOutcome>((resolve, reject) => {
@@ -479,7 +479,7 @@ export class CcAcpAgent {
         session.checkingDialog = true;
         void terminal.startupStatus!().then((status) => {
           if (session.current !== next || session.stopping) return;
-          if (status.startupIssue === "interactive-dialog" || status.startupIssue === "mcp-approval") {
+          if ((status.startupIssue === "interactive-dialog" && session.tools.size > 0) || status.startupIssue === "mcp-approval") {
             if (session.pendingPermissions.size > 0) return;
             void this.stopBlockedTurn(session, "Claude Code opened a terminal-only dialog. No approval was sent. Restart the chat and review the project permissions or plugin configuration.");
           } else if (status.state === "exited" || status.state === "absent") {
@@ -518,6 +518,13 @@ export class CcAcpAgent {
       stopped = true;
     } catch {}
     const error = acp.RequestError.internalError({ errorKind: "cli_host_needs_restart" }, stopped ? message : "Claude Code did not respond and its exit could not be verified. Use Restart before retrying.");
+    for (const toolCallId of session.tools.keys()) {
+      void this.client.sessionUpdate({
+        sessionId: session.host.sessionId,
+        update: { sessionUpdate: "tool_call_update", toolCallId, status: "failed" },
+      }).catch(() => {});
+    }
+    session.tools.clear();
     if (cancel && stopped) current?.resolve({ stopReason: "cancelled", _meta: { cliHostNeedsRestart: true } });
     else current?.reject(error);
     for (const prompt of queued) prompt.reject(error);
