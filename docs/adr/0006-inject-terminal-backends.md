@@ -14,3 +14,6 @@ If a stopped external session was never persisted by Claude Code, reopen
 it with its original UUID rather than asking Claude Code to resume a
 missing transcript. A failed history lookup is not proof of absence.
 Report recognized startup blockers without interacting with approval dialogs.
+Use standard plugin hooks for externally supervised permission requests and
+mode probes. If cancellation does not settle, stop the owned host and
+require an explicit restart instead of sending more input.

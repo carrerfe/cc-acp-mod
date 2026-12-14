@@ -15,7 +15,7 @@ Additional parameters by method:
 | --- | --- |
 | `host/claim` | Returns `version`, `generation`, `state` (`absent`, `running`, or `exited`), and the current `hostId` when running. `mcpConfigured: false` must be explicit for a live non-MCP reclaim. A provider with an MCP relay may return `relayURL`. |
 | `host/start` | `generation`, `executable`, `argv` (excluding executable), `cwd`, filtered `env`, `cols`, `rows`; returns `hostId`. |
-| `host/status` | `generation`, `hostId`; returns `state` and optionally `startupIssue` (`mcp-approval` or `missing-session`) for a recognized startup blocker. |
+| `host/status` | `generation`, `hostId`; returns `state` and optionally `startupIssue` (`mcp-approval`, `missing-session`, or `interactive-dialog`). The last classification can also be reported during a turn. |
 | `host/write` | `generation`, `hostId`, `data` (base64); acknowledges the raw write. |
 | `host/stop` | `generation`, `hostId`; waits for writer exit. |
 | `host/mcp` | `generation`, sorted `names`; binds the provider's stable loopback relay to the adapter's generation-specific Unix socket. |
@@ -51,6 +51,21 @@ Live reclaim does not relaunch the CLI.
 If the provider reports a startup blocker before the Mod connects, the
 Adapter reports it to the Client. It never approves an MCP startup
 dialog automatically.
+
+## Permissions and cancellation
+
+External hosts forward standard `PermissionRequest` hooks over the private,
+session-bound Adapter socket. This works when Claude Code's guard suppresses
+user Mod `classic.*` handlers and does not change any `PreToolUse` decisions.
+`AskUserQuestion` remains on its dedicated elicitation path. A `PostToolUse`
+hook reports permission mode only for the configured Read probe.
+
+The Adapter tries normal cancellation first. If the turn has not settled
+after three seconds, it stops the claimed host and tells the Client that a
+restart is required. Recognized terminal-only dialogs and a ten-minute turn
+with no progress also stop the host; time waiting on a Client permission
+does not count. No terminal prompt is answered by sending arbitrary keys,
+and queued input is not sent to a stopped host.
 
 ## MCP reclaim
 

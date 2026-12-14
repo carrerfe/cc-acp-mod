@@ -76,7 +76,7 @@ export async function launchHostSession(opts: {
   const mode = new ModeTracker(modes.initialMode);
   const terminal = await backend.claim(opts.sessionId);
   const dir = terminal.channelDirectory ?? socketDir(env);
-  const channel = new SessionChannel(join(dir, `${opts.sessionId}.sock`), undefined, opts.sessionId);
+  const channel = new SessionChannel(join(dir, `${opts.sessionId}.sock`), undefined, opts.sessionId, backend.requiresTrustedDirectory);
   channel.onEvent = (event) => opts.onEvent(event, mode);
   channel.onDisplaced = opts.onDisplaced ?? (() => {});
   let started = false;
@@ -162,6 +162,9 @@ async function waitForStartup(channel: SessionChannel, terminal: TerminalClaim, 
       }
       if (issue === "missing-session") {
         throw RequestError.internalError(undefined, "Claude Code could not resume the requested session. No replacement session was created.");
+      }
+      if (issue === "interactive-dialog") {
+        throw RequestError.internalError(undefined, "Claude Code opened a terminal-only dialog during startup. No approval was sent.");
       }
       if (result?.state === "exited" || result?.state === "absent") {
         throw RequestError.internalError(undefined, "Claude Code exited before the Mod connected. Check startup as the account that runs Claude Code.");

@@ -2,7 +2,7 @@ import { chmod, lstat, mkdir, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { createConnection, createServer as createNetServer, type Server as NetServer } from "node:net";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { json } from "node:stream/consumers";
 import { POLL_WINDOW_MS, type Command, type Hello, type ModEvent, type PermissionDecision } from "./protocol.js";
 
@@ -34,6 +34,7 @@ export class SessionChannel {
   private readonly commands: Command[] = [];
   private waiter?: Waiter;
   private readonly answers = new Map<string, PermissionDecision>();
+  private readonly liveHooks = new Set<string>();
   private readonly answerWaiters = new Map<string, { resolve: (d: PermissionDecision | null) => void; timer: NodeJS.Timeout }>();
   onEvent: (event: ModEvent) => void = () => {};
   onDisplaced: () => void = () => {};
@@ -45,7 +46,7 @@ export class SessionChannel {
   private received = 0;
   private readonly bufferedWaiters: Array<(value: void) => void> = [];
 
-  constructor(readonly path: string, private readonly pollWindowMs = POLL_WINDOW_MS, private readonly sessionId?: string) {
+  constructor(readonly path: string, private readonly pollWindowMs = POLL_WINDOW_MS, private readonly sessionId?: string, private readonly externalHooks = false) {
     this.helloPromise = new Promise((resolve) => (this.helloResolve = resolve));
   }
 
@@ -173,7 +174,7 @@ export class SessionChannel {
       clearTimeout(waiting.timer);
       waiting.resolve(decision);
     } else {
-      this.answers.set(requestId, decision);
+      if (!requestId.startsWith("hook:")) this.answers.set(requestId, decision);
     }
   }
 
@@ -232,13 +233,49 @@ export class SessionChannel {
         const decision = await this.nextAnswer(requestId);
         return decision ? reply(res, 200, { decision }) : reply(res, 204);
       }
+      if (this.externalHooks && req.method === "POST" && (req.url === "/hook/permission" || req.url === "/hook/mode")) {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 512 * 1024) return reply(res, 413);
+          chunks.push(chunk);
+        }
+        const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!this.sessionId || event.session_id !== this.sessionId) return reply(res, 403);
+        if (req.url === "/hook/mode") {
+          if (typeof event.permission_mode !== "string") return reply(res, 400);
+          this.onEvent({ type: "mode", mode: event.permission_mode });
+          return reply(res, 200, {});
+        }
+        if (event.hook_event_name !== "PermissionRequest" || typeof event.tool_name !== "string" ||
+            !event.tool_input || typeof event.tool_input !== "object" || Array.isArray(event.tool_input)) return reply(res, 400);
+        if (this.liveHooks.size >= 128) return reply(res, 503);
+        const requestId = `hook:${randomUUID()}`;
+        this.liveHooks.add(requestId);
+        const decision = this.nextAnswer(requestId, 275_000);
+        res.once("close", () => this.answerWaiters.get(requestId)?.resolve(null));
+        this.onEvent({
+          type: "permission_request", requestId, tool: event.tool_name,
+          input: event.tool_input ?? {},
+          ...(typeof event.tool_use_id === "string" ? { toolUseId: event.tool_use_id } : {}),
+          ...(Array.isArray(event.permission_suggestions) ? { suggestions: event.permission_suggestions } : {}),
+        });
+        try {
+          return reply(res, 200, { decision: await decision ?? "reject" });
+        } finally {
+          clearTimeout(this.answerWaiters.get(requestId)?.timer);
+          this.answerWaiters.delete(requestId);
+          this.liveHooks.delete(requestId);
+        }
+      }
       reply(res, 404);
     } catch {
       reply(res, 400);
     }
   }
 
-  private nextAnswer(requestId: string): Promise<PermissionDecision | null> {
+  private nextAnswer(requestId: string, timeout = this.pollWindowMs): Promise<PermissionDecision | null> {
     const ready = this.answers.get(requestId);
     if (ready) {
       this.answers.delete(requestId);
@@ -253,7 +290,7 @@ export class SessionChannel {
       const timer = setTimeout(() => {
         this.answerWaiters.delete(requestId);
         resolve(null);
-      }, this.pollWindowMs);
+      }, timeout);
       this.answerWaiters.set(requestId, { resolve, timer });
     });
   }
