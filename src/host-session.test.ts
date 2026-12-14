@@ -28,7 +28,7 @@ const { launchHostSession } = await import("./host-session.js");
 const { socketPath } = await import("./paths.js");
 
 let dir: string;
-const env = () => ({ ...process.env, XDG_RUNTIME_DIR: dir, CLAUDE_CODE_EXECUTABLE: "claude" });
+const env = () => ({ ...process.env, XDG_RUNTIME_DIR: dir, CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_EXECUTABLE: "claude" });
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "cc-acp-host-"));
@@ -100,4 +100,55 @@ test("configured MCP without an enabled stable endpoint is refused before the ch
   })).rejects.toThrow("Live reclaim with MCP is not supported");
   expect(await readFile(path, "utf8")).toBe("ownership sentinel");
   expect(tmux.killed).toBe(0);
+});
+
+test.each([false, true])("external restart preserves the UUID (transcript exists: %s)", async (history) => {
+  const sessionId = "s1";
+  if (history) {
+    await mkdir(join(dir, "projects", "work"), { recursive: true });
+    await writeFile(join(dir, "projects", "work", `${sessionId}.jsonl`), "{}\n");
+  }
+  const mod = new FakeMod(socketPath(sessionId, env()), sessionId);
+  const start = vi.fn(async () => { await mod.connect(); });
+  const backend = { requiresTrustedDirectory: true, check: async () => {}, claim: async () => ({
+    running: false, start, stop: async () => {}, release: async () => {},
+    enter: async () => {}, shiftTab: async () => {}, typeCommand: async () => {},
+  }) };
+  const host = await launchHostSession({ sessionId, cwd: "/", env: env(), backend, resume: true, onEvent: () => {} });
+  try {
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({
+      argv: expect.arrayContaining([history ? "--resume" : "--session-id", sessionId]),
+    }));
+    expect(host.sessionId).toBe(sessionId);
+  } finally {
+    await host.channel.close();
+    mod.halt();
+  }
+});
+
+test("external startup reports a known approval panel without pressing Enter", async () => {
+  const stop = vi.fn(async () => {});
+  const enter = vi.fn(async () => {});
+  const backend = { requiresTrustedDirectory: true, check: async () => {}, claim: async () => ({
+    running: false, start: async () => {}, stop, release: async () => {},
+    enter, shiftTab: async () => {}, typeCommand: async () => {},
+    startupStatus: async () => ({ state: "running", startupIssue: "mcp-approval" }),
+  }) };
+  await expect(launchHostSession({ sessionId: "s1", cwd: "/", env: env(), backend, startupTimeoutMs: 2000, onEvent: () => {} }))
+    .rejects.toThrow("waiting for MCP approval");
+  expect(enter).not.toHaveBeenCalled();
+  expect(stop).toHaveBeenCalledOnce();
+});
+
+test("external startup does not treat a failed history lookup as an empty session", async () => {
+  await writeFile(join(dir, "projects"), "not a directory");
+  const start = vi.fn(async () => {});
+  const backend = { requiresTrustedDirectory: true, check: async () => {}, claim: async () => ({
+    running: false, start, stop: async () => {}, release: async () => {},
+    enter: async () => {}, shiftTab: async () => {}, typeCommand: async () => {},
+  }) };
+  await expect(launchHostSession({ sessionId: "s1", cwd: "/", env: env(), backend, resume: true, onEvent: () => {} }))
+    .rejects.toThrow("Could not verify Claude session history");
+  expect(start).not.toHaveBeenCalled();
 });

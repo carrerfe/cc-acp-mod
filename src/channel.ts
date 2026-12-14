@@ -130,12 +130,24 @@ export class SessionChannel {
     for (const done of this.bufferedWaiters.splice(0)) done();
   }
 
-  waitForHello(timeoutMs: number): Promise<Hello> {
+  waitForHello(timeoutMs: number, signal?: AbortSignal): Promise<Hello> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`Mod did not connect within ${timeoutMs}ms`)), timeoutMs);
+      const clear = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      };
+      const abort = () => {
+        clear();
+        reject(signal?.reason);
+      };
+      const timer = setTimeout(() => {
+        clear();
+        reject(new Error(`Mod did not connect within ${timeoutMs}ms`));
+      }, timeoutMs);
+      signal?.addEventListener("abort", abort, { once: true });
       this.helloPromise.then(
         (hello) => {
-          clearTimeout(timer);
+          clear();
           resolve(hello);
         },
         reject,

@@ -12,6 +12,7 @@ export interface TerminalClaim {
   readonly relayURL?: string;
   readonly relaySocket?: string;
   bindMcp?(names: string[]): Promise<void>;
+  startupStatus?(): Promise<{ state: string; startupIssue?: string }>;
   start(opts: TerminalStart): Promise<void>;
   stop(): Promise<void>;
   release(): Promise<void>;

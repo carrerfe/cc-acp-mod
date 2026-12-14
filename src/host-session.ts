@@ -1,4 +1,5 @@
 import { dirname, join } from "node:path";
+import { RequestError } from "@agentclientprotocol/sdk";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { SessionChannel, waitFor } from "./channel.js";
@@ -10,6 +11,7 @@ import { PROTOCOL_VERSION, type Hello, type ModEvent } from "./protocol.js";
 import { readPermissionSettings, resolveModes, type ModeCatalogue } from "./modes.js";
 import type { TerminalBackend, TerminalClaim } from "./terminal-backend.js";
 import { forwardedEnv, tmuxBackend } from "./tmux.js";
+import { findTranscript } from "./transcript.js";
 
 export const MOD_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "mod");
 
@@ -93,7 +95,15 @@ export async function launchHostSession(opts: {
       await terminal.bindMcp(Object.keys(mcp.servers));
     }
 
-    const argv = [executable, "--plugin-dir", MOD_DIR, ...sessionArgs(opts)];
+    let resume = opts.resume;
+    if (backend.requiresTrustedDirectory && !terminal.running && resume && !opts.forkFrom) {
+      try {
+        resume = !!await findTranscript(opts.sessionId, env, true);
+      } catch {
+        throw RequestError.internalError(undefined, "Could not verify Claude session history; refusing to start a replacement.");
+      }
+    }
+    const argv = [executable, "--plugin-dir", MOD_DIR, ...sessionArgs({ ...opts, resume })];
     argv.push("--permission-mode", modes.initialMode);
     if (modes.bypassOffered && !backend.requiresTrustedDirectory) argv.push("--allow-dangerously-skip-permissions");
     argv.push(...modelArgs(env));
@@ -118,15 +128,15 @@ export async function launchHostSession(opts: {
         },
       });
       started = true;
-      hello = await channel.waitForHello(opts.startupTimeoutMs ?? STARTUP_TIMEOUT_MS).catch((err) => {
-        throw new Error(`Host Session failed to start: ${err.message}. A startup dialog may be blocking Claude Code or the Mod failed to load.`);
-      });
+      hello = await waitForStartup(channel, terminal, opts.startupTimeoutMs ?? STARTUP_TIMEOUT_MS, wantsMcp);
     }
     if (hello.protocolVersion !== PROTOCOL_VERSION) throw new Error("Mod protocol version skew");
     return { sessionId: opts.sessionId, channel, steering: hello.steering === true, modes, mode, terminal };
   } catch (err) {
     try {
       if (started) await terminal.stop();
+    } catch {
+      throw RequestError.internalError(undefined, "Claude Code startup failed and the host could not be stopped safely.");
     } finally {
       try {
         await channel.close();
@@ -135,6 +145,41 @@ export async function launchHostSession(opts: {
       }
     }
     throw err;
+  }
+}
+
+async function waitForStartup(channel: SessionChannel, terminal: TerminalClaim, timeout: number, wantsMcp: boolean): Promise<Hello> {
+  const abort = new AbortController();
+  const hello = channel.waitForHello(timeout, abort.signal);
+  const status = terminal.startupStatus?.bind(terminal);
+  const inspect = async (check: NonNullable<TerminalClaim["startupStatus"]>): Promise<never> => {
+    for (;;) {
+      await sleep(250, undefined, { signal: abort.signal });
+      const result = await check().catch(() => undefined);
+      const issue = result?.startupIssue;
+      if (issue === "mcp-approval") {
+        throw RequestError.internalError(undefined, "Claude Code is waiting for MCP approval. Review the project MCP configuration interactively as the account that runs Claude Code, then retry. No approval was sent.");
+      }
+      if (issue === "missing-session") {
+        throw RequestError.internalError(undefined, "Claude Code could not resume the requested session. No replacement session was created.");
+      }
+      if (result?.state === "exited" || result?.state === "absent") {
+        throw RequestError.internalError(undefined, "Claude Code exited before the Mod connected. Check startup as the account that runs Claude Code.");
+      }
+    }
+  };
+  try {
+    return await (status ? Promise.race([hello, inspect(status)]) : hello);
+  } catch (err) {
+    if (err instanceof RequestError) throw err;
+    if (!status) {
+      throw new Error(`Host Session failed to start: ${(err as Error).message}. A startup dialog may be blocking Claude Code or the Mod failed to load.`);
+    }
+    throw RequestError.internalError(undefined, wantsMcp
+      ? "Claude Code did not complete startup. Check for an MCP approval or other startup dialog in the project; no dialog was accepted."
+      : "Claude Code did not complete startup. Check for an interactive startup dialog or Mod load failure.");
+  } finally {
+    abort.abort();
   }
 }
 
