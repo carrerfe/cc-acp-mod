@@ -1,6 +1,6 @@
 {
   "name": "@carrerfe/portal-claude-cli-acp",
-  "version": "0.3.0-portal.1",
+  "version": "0.3.0-portal.2",
   "description": "ACP agent for Claude Code that drives an interactive session in tmux",
   "license": "MIT",
   "repository": {
@@ -27,7 +27,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.7.0",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "bundleDependencies": ["@agentclientprotocol/sdk", "zod"],
   "devDependencies": {
