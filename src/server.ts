@@ -1,10 +1,11 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { CcAcpAgent, type HostLauncher } from "./agent.js";
 import { launchHostSession } from "./host-session.js";
+import type { TerminalBackend } from "./terminal-backend.js";
 
 const { AGENT_METHODS, CLIENT_METHODS } = acp;
 
-export function serveAgent(stream: acp.Stream, version: string, launch: HostLauncher = launchHostSession) {
+export function serveAgent(stream: acp.Stream, version: string, launch: HostLauncher = launchHostSession, backend?: TerminalBackend) {
   let agent: CcAcpAgent | undefined;
   const conn = acp
     .agent({ name: "cc-acp" })
@@ -17,6 +18,8 @@ export function serveAgent(stream: acp.Stream, version: string, launch: HostLaun
         },
         version,
         launch,
+        undefined,
+        backend,
       );
     })
     .onRequest(AGENT_METHODS.initialize, (ctx) => agent!.initialize(ctx.params))

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -9,12 +9,18 @@ const tmux = vi.hoisted(() => ({ killed: 0, startedArgv: [] as string[][], onSta
 vi.mock("./launch.js", () => ({ checkClaudeVersion: async () => {}, checkTmux: async () => {}, trustDirectory: async () => {} }));
 vi.mock("./tmux.js", () => ({
   forwardedEnv: () => ({}),
-  hasSession: async () => true,
-  killSession: async () => void tmux.killed++,
-  sendEnter: async () => {},
-  startSession: async (o: { argv: string[] }) => {
-    tmux.startedArgv.push(o.argv);
-    await tmux.onStart();
+  tmuxBackend: {
+    check: async () => {},
+    claim: async () => ({
+      running: true,
+      mcpConfigured: false,
+      stop: async () => void tmux.killed++,
+      release: async () => {},
+      start: async (o: { argv: string[] }) => {
+        tmux.startedArgv.push(o.argv);
+        await tmux.onStart();
+      },
+    }),
   },
 }));
 
@@ -32,7 +38,7 @@ beforeEach(async () => {
 });
 afterEach(() => rm(dir, { recursive: true, force: true }));
 
-async function reattach(oldHello: { protocolVersion: number; busy?: boolean }, extra: { skewIdleTimeoutMs?: number } = {}, afterOld?: (old: FakeMod) => Promise<void>) {
+async function reattach(oldHello: { protocolVersion: number; busy?: boolean }) {
   const sessionId = "s1";
   const old = new FakeMod(socketPath(sessionId, env()), sessionId);
   const fresh = new FakeMod(socketPath(sessionId, env()), sessionId);
@@ -47,14 +53,14 @@ async function reattach(oldHello: { protocolVersion: number; busy?: boolean }, e
       }
     }
   })();
-  const launching = launchHostSession({ sessionId, cwd: "/", env: env(), resume: true, onEvent: () => {}, ...extra });
+  const launching = launchHostSession({ sessionId, cwd: "/", env: env(), resume: true, onEvent: () => {} });
+  const checked = oldHello.protocolVersion === 1
+    ? launching.then((host) => host.channel.close())
+    : expect(launching).rejects.toThrow("Mod protocol version skew");
   await connecting;
-  await afterOld?.(old);
-  const host = await launching;
+  await checked;
   old.halt();
   fresh.halt();
-  await host.channel.close();
-  return host;
 }
 
 test("matching protocol version Reattaches without relaunching", async () => {
@@ -63,24 +69,35 @@ test("matching protocol version Reattaches without relaunching", async () => {
   expect(tmux.killed).toBe(0);
 });
 
-test("version mismatch while idle Revives immediately with resume", async () => {
+test("version mismatch while idle refuses reclaim without killing the host", async () => {
   await reattach({ protocolVersion: 0 });
-  expect(tmux.killed).toBeGreaterThan(0);
-  expect(tmux.startedArgv).toHaveLength(1);
-  expect(tmux.startedArgv[0]).toEqual(expect.arrayContaining(["--resume", "s1"]));
-});
-
-test("version mismatch mid-turn waits for turn_completed before Reviving", async () => {
-  await reattach({ protocolVersion: 0, busy: true }, {}, async (old) => {
-    await new Promise((r) => setTimeout(r, 100));
-    expect(tmux.startedArgv).toHaveLength(0);
-    await old.emit({ type: "turn_completed", reason: "answer" });
-  });
-  expect(tmux.startedArgv).toHaveLength(1);
+  expect(tmux.killed).toBe(0);
+  expect(tmux.startedArgv).toHaveLength(0);
 });
 
 test("version mismatch with a turn that never ends keeps the existing session instead of hanging", async () => {
-  await reattach({ protocolVersion: 0, busy: true }, { skewIdleTimeoutMs: 100 });
+  await reattach({ protocolVersion: 0, busy: true });
   expect(tmux.startedArgv).toHaveLength(0);
+  expect(tmux.killed).toBe(0);
+});
+
+test("a denied claim leaves the Mod socket path untouched", async () => {
+  const path = socketPath("s1", env());
+  await mkdir(join(dir, "cc-acp"));
+  await writeFile(path, "ownership sentinel");
+  const backend = { check: async () => {}, claim: async () => { throw new Error("busy"); } };
+  await expect(launchHostSession({ sessionId: "s1", cwd: "/", env: env(), backend, resume: true, onEvent: () => {} }))
+    .rejects.toThrow("busy");
+  expect(await readFile(path, "utf8")).toBe("ownership sentinel");
+});
+
+test("configured MCP without an enabled stable endpoint is refused before the channel binds", async () => {
+  const path = socketPath("s1", env());
+  await mkdir(join(dir, "cc-acp"));
+  await writeFile(path, "ownership sentinel");
+  await expect(launchHostSession({
+    sessionId: "s1", cwd: "/", env: env(), hasMcp: true, resume: true, onEvent: () => {},
+  })).rejects.toThrow("Live reclaim with MCP is not supported");
+  expect(await readFile(path, "utf8")).toBe("ownership sentinel");
   expect(tmux.killed).toBe(0);
 });

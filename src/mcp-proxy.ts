@@ -185,14 +185,16 @@ export class McpProxy {
   private port = 0;
   private readonly endpoints = new Map<string, Endpoint>();
 
-  async start(): Promise<void> {
-    if (this.server) return;
-    this.server = createServer((req, res) => void this.handle(req, res));
+  async start(port = 0): Promise<number> {
+    if (this.server) return this.port;
+    const server = createServer((req, res) => void this.handle(req, res));
     await new Promise<void>((resolve, reject) => {
-      this.server!.once("error", reject);
-      this.server!.listen(0, "127.0.0.1", resolve);
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", resolve);
     });
-    this.port = (this.server.address() as { port: number }).port;
+    this.server = server;
+    this.port = (server.address() as { port: number }).port;
+    return this.port;
   }
 
   register(sessionId: string, names: string[]): Record<string, HostMcpServer> {

@@ -61,6 +61,9 @@ let idleMs = DEFAULT_IDLE_MS
 let unownedSince: number | undefined
 let turnActive = false
 let hitMaxTokens = false
+let controlSocket = ''
+let hostInstance = ''
+let tmuxInstance = ''
 const spawnToolUse = new Map<string, string>()
 let watchingAgents = false
 let lastBackgroundCount = 0
@@ -260,8 +263,7 @@ function submitPrompt($: any, text: string) {
   $.clock.after(PANEL_WAIT_MS, async () => {
     if (settled || turnsStarted !== before || compactions !== compactionsBefore) return
     try {
-      const sessionId = await $.session.id()
-      await $.process.run(['tmux', '-L', TMUX_SOCKET, 'send-keys', '-t', `cc-acp-${sessionId}`, 'Escape'])
+      await hostCallback($, 'escape')
     } catch {}
     finish(`/${slash[1]} opens an interactive panel, which this Client can't show.`)
   })
@@ -369,13 +371,34 @@ function scheduleReapCheck($: any) {
   $.clock.after(Math.min(MAX_REAP_CHECK_MS, idleMs), () => reapCheck($))
 }
 
+async function hostCallback($: any, action: 'escape' | 'reap') {
+  const sessionId = await $.session.id()
+  if (action === 'reap' && (connected || isBusy())) return
+  if (controlSocket && hostInstance) {
+    const id = `${action}-${Date.now()}-${++nextRequest}`
+    await $.http.fetch('http://provider/rpc', {
+      socketPath: controlSocket,
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: `mod/${action}`, params: {
+        version: 1, sessionId, hostId: hostInstance, requestId: id,
+      } }),
+    })
+    return
+  }
+  if (!/^[a-zA-Z0-9-]+$/.test(tmuxInstance)) return
+  const target = (await $.process.run(['tmux', '-L', TMUX_SOCKET, 'display-message', '-p', '-t', `cc-acp-${sessionId}:`, '#{session_id}'])).stdout.trim()
+  if (!/^\$\d+$/.test(target) || (action === 'reap' && (connected || isBusy()))) return
+  const format = `#{==:#{@cc-acp-instance},${tmuxInstance}}`
+  const command = action === 'escape' ? `send-keys -t ${target}: Escape` : `kill-session -t ${target}`
+  await $.process.run(['tmux', '-L', TMUX_SOCKET, 'if-shell', '-F', '-t', `${target}:`, format, command])
+}
+
 async function reapCheck($: any): Promise<void> {
   if (connected || isBusy()) unownedSince = connected ? undefined : Date.now()
   if (!connected && unownedSince !== undefined && Date.now() - unownedSince >= idleMs) {
     try {
-      const sessionId = await $.session.id()
-      if (socketPath) await $.process.run(['rm', '-f', socketPath])
-      await $.process.run(['tmux', '-L', TMUX_SOCKET, 'kill-session', '-t', `cc-acp-${sessionId}`])
+      await hostCallback($, 'reap')
     } catch {}
     return
   }
@@ -388,6 +411,9 @@ export const register: Register = (on) => {
       started = true
       await restore($)
       const dir = (await $.process.run(['printenv', 'CC_ACP_SOCKET_DIR'])).stdout.trim()
+      controlSocket = (await $.process.run(['printenv', 'CC_ACP_MOD_CONTROL_SOCKET'])).stdout.trim()
+      hostInstance = (await $.process.run(['printenv', 'CC_ACP_MOD_HOST_ID'])).stdout.trim()
+      tmuxInstance = (await $.process.run(['printenv', 'CC_ACP_TMUX_INSTANCE'])).stdout.trim()
       probeFile = (await $.process.run(['printenv', 'CC_ACP_PROBE_FILE'])).stdout.trim()
       probeCommand = (await $.process.run(['printenv', 'CC_ACP_PROBE_COMMAND'])).stdout.trim()
       idleMs = parseIdleMs((await $.process.run(['printenv', 'CC_ACP_IDLE_TIMEOUT_MS'])).stdout.trim())

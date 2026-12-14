@@ -53,7 +53,8 @@ async function setup(promptText: string, run: (req: { command: string; args: str
     process: {
       run: async (argv: string[]) => {
         processCalls.push(argv);
-        const env: Record<string, string> = { CC_ACP_SOCKET_DIR: "/tmp/s", CC_ACP_IDLE_TIMEOUT_MS: "0" };
+        const env: Record<string, string> = { CC_ACP_SOCKET_DIR: "/tmp/s", CC_ACP_IDLE_TIMEOUT_MS: "0", CC_ACP_TMUX_INSTANCE: "fixture" };
+        if (argv.includes("display-message")) return { stdout: "$0" };
         return { stdout: argv[0] === "printenv" ? (env[argv[1]] ?? "") : "" };
       },
     },
@@ -178,7 +179,7 @@ describe("slash prompts", () => {
     await t.advance(2900);
     expect(t.completions()).toEqual([]);
     await t.advance(200);
-    expect(t.processCalls).toContainEqual(["tmux", "-L", "cc-acp", "send-keys", "-t", "cc-acp-sess1", "Escape"]);
+    expect(t.processCalls).toContainEqual(["tmux", "-L", "cc-acp", "if-shell", "-F", "-t", "$0:", "#{==:#{@cc-acp-instance},fixture}", "send-keys -t $0: Escape"]);
     expect(t.chunks()).toEqual([{ type: "chunk", kind: "text", text: "/release-notes opens an interactive panel, which this Client can't show." }]);
     expect(t.completions()).toEqual([{ type: "turn_completed", reason: "answer" }]);
   });

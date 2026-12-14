@@ -1,4 +1,5 @@
 node_modules
+.npm-cache/
 dist
 mod/.claude-plugin/types
 mod/tsconfig.json
