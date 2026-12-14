@@ -38,7 +38,7 @@ export type HostLauncher = (opts: {
 
 interface QueuedPrompt {
   text: string;
-  resolve: (result: { stopReason: acp.StopReason; usage?: acp.Usage }) => void;
+  resolve: (result: PromptOutcome) => void;
   reject: (err: Error) => void;
   cancelRequested: boolean;
 }
@@ -51,7 +51,7 @@ interface Hold {
   grace?: NodeJS.Timeout;
 }
 
-type PromptOutcome = { stopReason: acp.StopReason; usage?: acp.Usage };
+type PromptOutcome = { stopReason: acp.StopReason; usage?: acp.Usage; _meta?: { cliHostNeedsRestart: boolean } };
 
 interface Session {
   mcpProxy: McpProxy;
@@ -62,6 +62,11 @@ interface Session {
   taskPlan: TaskPlan;
   tools: Map<string, { tool: string; input: Record<string, unknown> }>;
   current?: QueuedPrompt;
+  dialogWatch?: NodeJS.Timeout;
+  cancelWatch?: NodeJS.Timeout;
+  checkingDialog?: boolean;
+  lastTurnProgress?: number;
+  stopping?: boolean;
   turnUsage?: acp.Usage;
   models: ModelInfo[];
   currentModel: string;
@@ -86,6 +91,8 @@ export const FAST_CONFIG_ID = "fast";
 const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const FAST_VALUES = ["off", "on"];
 const SET_CONFIG_TIMEOUT_MS = 30_000;
+const CANCEL_GRACE_MS = 3_000;
+const NO_PROGRESS_MS = 10 * 60_000;
 export const HOLD_CAP_MS = 10 * 60_000;
 export const HOLD_GRACE_MS = 5_000;
 
@@ -349,6 +356,7 @@ export class CcAcpAgent {
 
   private async applyModel(session: Session, id: string): Promise<void> {
     if (id === session.currentModel) return;
+    this.requireExternalIdle(session);
     const changed = new Promise<void>((resolve) => session.modelWaiters.set(id, resolve));
     try {
       await switchModel(session.host, id, changed, async () => { await session.host.terminal?.enter(); });
@@ -361,6 +369,7 @@ export class CcAcpAgent {
     const allowed = option === "effort" ? EFFORT_LEVELS : FAST_VALUES;
     if (!allowed.includes(value)) throw new Error(`Unknown ${option} value ${value}`);
     if (value === session[option]) return;
+    this.requireExternalIdle(session);
     const key = `${option}:${value}`;
     let timer: NodeJS.Timeout | undefined;
     const applied = new Promise<void>((resolve, reject) => {
@@ -390,6 +399,7 @@ export class CcAcpAgent {
   async setSessionMode(params: acp.SetSessionModeRequest): Promise<acp.SetSessionModeResponse> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
+    this.requireExternalIdle(session);
     const { host } = session;
     if (!host.modes.availableModes.some((m) => m === params.modeId)) {
       throw new Error(`Mode "${params.modeId}" is not available for this session`);
@@ -413,9 +423,10 @@ export class CcAcpAgent {
   async prompt(params: acp.PromptRequest, signal?: AbortSignal): Promise<acp.PromptResponse> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
+    if (session.stopping) throw acp.RequestError.internalError(undefined, "Claude host stopped or blocked. Restart this chat before sending another prompt.");
     const converted = promptText(params.prompt, session.attachments);
     const text = typeof converted === "string" && !session.intake ? converted : await this.afterIntake(session, converted);
-    return await new Promise<{ stopReason: acp.StopReason; usage?: acp.Usage }>((resolve, reject) => {
+    return await new Promise<PromptOutcome>((resolve, reject) => {
       const entry: QueuedPrompt = { text, resolve, reject, cancelRequested: false };
       session.queue.push(entry);
       signal?.addEventListener("abort", () => this.cancelPrompt(session, entry), { once: true });
@@ -440,6 +451,7 @@ export class CcAcpAgent {
 
   async close(): Promise<void> {
     await Promise.all([...this.sessions.values()].map(async (s) => {
+      this.clearTurnWatch(s);
       this.clearHold(s);
       await s.host.channel.close();
       await s.host.terminal?.release();
@@ -450,11 +462,65 @@ export class CcAcpAgent {
   }
 
   private startNext(session: Session): void {
-    if (session.current) return;
+    if (session.current || session.stopping) return;
     const next = session.queue.shift();
     if (!next) return;
     session.current = next;
     session.host.channel.send({ type: "prompt", text: next.text });
+    const terminal = session.host.terminal;
+    if (terminal?.startupStatus) {
+      session.lastTurnProgress = Date.now();
+      session.dialogWatch = setInterval(() => {
+        if (session.checkingDialog || session.current !== next || session.stopping) return;
+        if (session.pendingPermissions.size === 0 && Date.now() - session.lastTurnProgress! >= NO_PROGRESS_MS) {
+          void this.stopBlockedTurn(session, "Claude Code reported no turn progress for 10 minutes. A terminal dialog or stalled tool may be blocking it. Restart this chat to resume.");
+          return;
+        }
+        session.checkingDialog = true;
+        void terminal.startupStatus!().then((status) => {
+          if (session.current !== next || session.stopping) return;
+          if (status.startupIssue === "interactive-dialog" || status.startupIssue === "mcp-approval") {
+            if (session.pendingPermissions.size > 0) return;
+            void this.stopBlockedTurn(session, "Claude Code opened a terminal-only dialog. No approval was sent. Restart the chat and review the project permissions or plugin configuration.");
+          } else if (status.state === "exited" || status.state === "absent") {
+            void this.stopBlockedTurn(session, "Claude Code exited before the turn finished. Restart this chat to resume.");
+          }
+        }).catch(() => {}).finally(() => { session.checkingDialog = false; });
+      }, 500);
+      session.dialogWatch.unref();
+    }
+  }
+
+  private requireExternalIdle(session: Session): void {
+    if (session.host.terminal?.startupStatus && (session.current || session.stopping)) {
+      throw acp.RequestError.internalError(undefined, "Claude Code is busy or blocked. Stop the turn or restart the chat before changing settings.");
+    }
+  }
+
+  private clearTurnWatch(session: Session): void {
+    clearInterval(session.dialogWatch);
+    clearTimeout(session.cancelWatch);
+    session.dialogWatch = session.cancelWatch = undefined;
+  }
+
+  private async stopBlockedTurn(session: Session, message: string, cancel = false): Promise<void> {
+    if (session.stopping) return;
+    session.stopping = true;
+    const current = session.current;
+    session.current = undefined;
+    this.clearTurnWatch(session);
+    this.clearHold(session);
+    for (const pending of [...session.pendingPermissions.values()]) pending.reject();
+    const queued = session.queue.splice(0);
+    let stopped = false;
+    try {
+      await session.host.terminal!.stop();
+      stopped = true;
+    } catch {}
+    const error = acp.RequestError.internalError({ errorKind: "cli_host_needs_restart" }, stopped ? message : "Claude Code did not respond and its exit could not be verified. Use Restart before retrying.");
+    if (cancel && stopped) current?.resolve({ stopReason: "cancelled", _meta: { cliHostNeedsRestart: true } });
+    else current?.reject(error);
+    for (const prompt of queued) prompt.reject(error);
   }
 
   private cancelPrompt(session: Session, entry: QueuedPrompt): void {
@@ -463,7 +529,16 @@ export class CcAcpAgent {
       entry.cancelRequested = true;
       for (const pending of [...session.pendingPermissions.values()]) pending.reject();
       session.host.channel.send({ type: "cancel" });
-      if (session.hold) this.settleHold(session, { stopReason: "cancelled" });
+      if (session.host.terminal?.startupStatus) {
+        session.cancelWatch = setTimeout(() => {
+          if (session.current === entry) {
+            void this.stopBlockedTurn(session, "Claude Code was stopped. Restart this chat before sending another prompt.", true);
+          }
+        }, CANCEL_GRACE_MS);
+        session.cancelWatch.unref();
+      } else if (session.hold) {
+        this.settleHold(session, { stopReason: "cancelled" });
+      }
       return;
     }
     const index = session.queue.indexOf(entry);
@@ -483,6 +558,7 @@ export class CcAcpAgent {
     const hold = session.hold;
     const done = session.current;
     this.clearHold(session);
+    this.clearTurnWatch(session);
     session.current = undefined;
     if (done && hold) done.resolve(outcome ?? hold.outcome);
     this.startNext(session);
@@ -554,6 +630,10 @@ export class CcAcpAgent {
       }
     };
     session.pendingPermissions.set(event.requestId, { reject: () => answer("reject"), ask });
+    if (session.current?.cancelRequested || session.stopping) {
+      answer("reject");
+      return;
+    }
     await ask();
   }
 
@@ -561,6 +641,7 @@ export class CcAcpAgent {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
+    this.clearTurnWatch(session);
     await session.mcpProxy.close();
     const error = new Error("Session taken over by another Adapter");
     const prompts = [...(session.current ? [session.current] : []), ...session.queue.splice(0)];
@@ -574,6 +655,11 @@ export class CcAcpAgent {
 
   private async onEvent(sessionId: string, event: ModEvent, mode: ModeTracker): Promise<void> {
     const session = this.sessions.get(sessionId);
+    if (session?.current && (event.type === "chunk" || event.type === "tool_started" ||
+        event.type === "tool_finished" || event.type === "permission_request" ||
+        event.type === "turn_started" || event.type === "background_agents")) {
+      session.lastTurnProgress = Date.now();
+    }
     if (session?.hold) this.armHoldCap(session);
     if (event.type === "mode") {
       if (mode.update(event.mode)) {
@@ -709,6 +795,7 @@ export class CcAcpAgent {
         return;
       }
       this.clearHold(session);
+      this.clearTurnWatch(session);
       session.current = undefined;
       if (stopReason) done.resolve({ stopReason, ...(usage ? { usage } : {}) });
       else done.reject(new Error(`Turn ended with ${event.reason}`));

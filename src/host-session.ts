@@ -163,6 +163,9 @@ async function waitForStartup(channel: SessionChannel, terminal: TerminalClaim, 
       if (issue === "missing-session") {
         throw RequestError.internalError(undefined, "Claude Code could not resume the requested session. No replacement session was created.");
       }
+      if (issue === "interactive-dialog") {
+        throw RequestError.internalError(undefined, "Claude Code opened a terminal-only dialog during startup. No approval was sent.");
+      }
       if (result?.state === "exited" || result?.state === "absent") {
         throw RequestError.internalError(undefined, "Claude Code exited before the Mod connected. Check Claude Code startup as the chat account.");
       }

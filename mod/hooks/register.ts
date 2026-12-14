@@ -289,6 +289,8 @@ function runCommand(
     pendingQuestions.delete(command.requestId)
   } else if (command.type === 'cancel') {
     pendingCommand?.(undefined, 'aborted')
+    for (const resolve of pendingQuestions.values()) resolve(null)
+    pendingQuestions.clear()
     void $.turn.abort().catch(() => {})
   } else if (command.type === 'set_model' && command.id !== undefined) {
     void $.command
