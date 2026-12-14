@@ -19,10 +19,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: 24.13.0
           package-manager-cache: false
       - name: Verify package and tag
         run: |
+          test "$(npm --version)" = 11.6.2
           node --input-type=module <<'JS'
           import { readFileSync } from "node:fs";
           const { name, version } = JSON.parse(readFileSync("package.json"));
