@@ -1,0 +1,58 @@
+# External terminal backend (experimental, v1)
+
+The default is tmux. To use an external provider, the supervisor sets
+`CC_ACP_HOST_SOCKET` (absolute path) and `CC_ACP_HOST_OWNER` (adapter-specific
+bearer credential). The socket and its immediate parent must be private to,
+and owned by, the adapter account. Use one directory per chat. The stable
+Mod listener is in its `mod` subdirectory. The external mode requires
+existing Claude cwd trust; it does not create trust or offer bypass mode.
+
+The adapter sends one JSON-RPC 2.0 request per HTTP `POST /rpc`, with a
+unique `id` and parameters `version`, `requestId`, and `sessionId`.
+Additional parameters by method:
+
+| Method | Parameters and result |
+| --- | --- |
+| `host/claim` | Returns `version`, `generation`, `state` (`absent`, `running`, or `exited`), and the current `hostId` when running. `mcpConfigured: false` must be explicit for a live non-MCP reclaim. |
+| `host/start` | `generation`, `executable`, `argv` (excluding executable), `cwd`, filtered `env`, `cols`, `rows`; returns `hostId`. |
+| `host/status` | `generation`, `hostId`; returns `state`. |
+| `host/write` | `generation`, `hostId`, `data` (base64); acknowledges the raw write. |
+| `host/stop` | `generation`, `hostId`; waits for writer exit. |
+| `host/release` | `generation` and `hostId` if known; preserves the host. |
+
+Complete replies use HTTP 200. RPC codes `-32001` through `-32006` are busy,
+stale, unavailable, version mismatch, denied, and uncertain outcome. Frames
+are limited to 64 KiB and writes to 16 KiB. There are no automatic retries
+after ambiguous I/O. The provider must independently enforce peer UID, chat
+and native UUID, supervisor-confirmed process lifetime, generation, and
+instance checks. The adapter claims before any Mod socket rebind and does
+not kill a surviving host on a failed attach. The package does not supply
+the provider; its test fixture is not a production server.
+
+The provider injects `CC_ACP_MOD_CONTROL_SOCKET` and `CC_ACP_MOD_HOST_ID`
+into the host, not the adapter's owner credential. This separate narrow
+endpoint accepts only `mod/escape` and `mod/reap` with `version`,
+`sessionId`, `requestId`, and `hostId`. The provider must validate instance
+identity and current ownership and independently enforce idle/unowned
+conditions before reap. No generic write or lifecycle RPC goes to the Mod.
+The tmux backend implements the equivalent callbacks using a per-instance
+option and exact tmux target. External model confirmations do not send blind
+Enter.
+
+## MCP reclaim
+
+Reclaim with MCP is refused by default. The lab-only
+`CC_ACP_STABLE_MCP=1` enables the tmux path: the adapter binds its session's
+original loopback port or fails instead of substituting a new one. There is
+no listener while the adapter is dead; the unchanged Claude CLI can reach
+the replacement once it has reclaimed. Supply the same MCP names on
+reclaim. The external provider does not enable MCP reclaim and will need a
+supervised relay or another way to reserve the endpoint.
+
+On an approved isolated subscription lab, with paid fallback disabled and
+the private tmux wrapper on `PATH`, run
+`CC_ACP_SUBSCRIPTION_LAB=1 node e2e/run.mjs --mcp-reclaim-only` after building.
+It issues two turns and checks the same pane after adapter-only `SIGKILL`
+and synthetic fixture generations A then B. If the lab's security plugin
+intercepts the ACP permission, approve only the identified fixture call
+once in that lab pane. Do not turn off the security plugin or bypass mode.
