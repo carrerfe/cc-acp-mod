@@ -1,6 +1,6 @@
 {
-  "name": "@mintopia/cc-acp",
-  "version": "0.3.0",
+  "name": "@carrerfe/portal-claude-cli-acp",
+  "version": "0.3.0-portal.1",
   "description": "ACP agent for Claude Code that drives an interactive session in tmux",
   "license": "MIT",
   "repository": {
@@ -26,8 +26,10 @@
     "e2e": "npm run build && node e2e/run.mjs"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^1.7.0"
+    "@agentclientprotocol/sdk": "1.7.0",
+    "zod": "4.4.3"
   },
+  "bundleDependencies": ["@agentclientprotocol/sdk", "zod"],
   "devDependencies": {
     "@types/node": "^26.6.4",
     "ajv": "^8.20.0",
