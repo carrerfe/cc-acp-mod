@@ -1,6 +1,6 @@
 # cc-acp
 
-An [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent for Claude Code. It drives a real interactive `claude` session in tmux instead of using the Claude Agent SDK. A bundled Mod reports session events back to the Adapter, so cc-acp installs nothing into `~/.claude`. It aims to match the feature set of the Reference Adapter (Zed's `claude-agent-acp`). See [ADR-0001](docs/adr/0001-interactive-cli-in-tmux-not-agent-sdk.md) for why it works this way.
+An [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent for Claude Code. It drives a real interactive `claude` session, in tmux by default, instead of using the Claude Agent SDK. A bundled Mod reports session events back to the Adapter, so cc-acp installs nothing into `~/.claude`. It aims to match the feature set of the Reference Adapter (Zed's `claude-agent-acp`). See [ADR-0001](docs/adr/0001-interactive-cli-in-tmux-not-agent-sdk.md) for why it works this way.
 
 ## Features
 
@@ -31,7 +31,7 @@ cc-acp next to the Reference Adapter, `@agentclientprotocol/claude-agent-acp` 0.
 | Permission modes | Default, Accept Edits, Plan, Auto, Bypass; `dontAsk` accepted as a default | Default, Accept Edits, Plan, Auto, Bypass |
 | Model and effort | Switched live through the SDK | Config options and `session/set_model` (full ids like `claude-sonnet-5-5` map to the matching alias). A model change runs `/model` in the session and confirms its dialog |
 | Slash commands | ✓, plus `/mcp` reconnect, enable and disable | ✓ Command list sent to the Client |
-| Client MCP servers | stdio, HTTP, SSE, passed to the SDK | stdio, HTTP, SSE, through an Adapter-owned proxy that survives Reattach |
+| Client MCP servers | stdio, HTTP, SSE, passed to the SDK | stdio, HTTP, SSE, through an Adapter-owned proxy; live reclaim requires endpoint continuity |
 | Permission requests | ✓ | ✓ |
 | Terminals | Tool call terminal output | Bash output as a terminal |
 | Images and embedded context | ✓ | ✓ |
@@ -46,7 +46,7 @@ cc-acp next to the Reference Adapter, `@agentclientprotocol/claude-agent-acp` 0.
 ## Requirements
 
 - Node.js 20+
-- tmux on `PATH`. Without it, `session/new` fails with an error saying tmux is required.
+- tmux on `PATH` for the default backend. Without it, `session/new` fails with an error saying tmux is required.
 - Claude Code 2.1.293 or newer, logged in.
 
 ## Quick start
@@ -87,6 +87,13 @@ These variables match the Reference Adapter.
 
 The Adapter forwards all `ANTHROPIC_*` and `CLAUDE_*` variables to the Host Session.
 
+### External terminal backend
+
+Supervisors can opt in to an experimental Host Provider over a private Unix
+socket. tmux remains the default; no Host Provider is bundled. See the
+[provider contract](docs/terminal-backend.md) and [ADR-0006](docs/adr/0006-inject-terminal-backends.md).
+Live reclaim with MCP requires [endpoint continuity](docs/adr/0007-preserve-mcp-endpoints-on-reclaim.md).
+
 ## How it works
 
 ```
@@ -96,10 +103,10 @@ Client <--ACP/stdio--> Adapter <--tmux keystrokes--> Host Session (claude)
                                     (events from the Mod)
 ```
 
-- The Adapter is the process the Client launches. It owns the ACP sessions and starts one Host Session per session, an interactive Claude Code running unattended in tmux.
+- The Adapter is the process the Client launches. It owns the ACP sessions and starts one interactive Claude Code Host Session per session through its Terminal Backend.
 - The Adapter loads the Mod into each Host Session. The Mod reports messages, tool calls, permission requests and questions over a per-session socket that the Adapter serves ([ADR-0002](docs/adr/0002-adapter-serves-per-session-socket.md)).
-- Conversation content and state come only from the Mod. The Adapter uses tmux to send keystrokes, never to scrape the screen ([ADR-0003](docs/adr/0003-no-screen-scraping.md)).
-- The Adapter does not hand the Client's MCP servers to the Host Session. It exposes a stable proxy endpoint per server and forwards to whatever the currently attached Client supplied, so MCP keeps working after a Reattach ([ADR-0004](docs/adr/0004-adapter-proxies-client-mcp-servers.md)).
+- Conversation content and state come only from the Mod. The Terminal Backend sends input, never scrapes the screen ([ADR-0003](docs/adr/0003-no-screen-scraping.md)).
+- The Adapter does not hand the Client's MCP servers to the Host Session. It proxies each server to the current Client's configuration; Reattach with live MCP requires the original endpoint and route names ([ADR-0004](docs/adr/0004-adapter-proxies-client-mcp-servers.md)).
 - Only one Adapter, the Owner, serves a Host Session at a time. A newer claim displaces the previous Owner.
 
 ## Limitations

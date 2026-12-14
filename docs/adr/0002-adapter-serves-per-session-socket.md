@@ -4,4 +4,5 @@ Mods run sandboxed and cannot listen on a socket, and we want Host Sessions to s
 
 ## Consequences
 
+- The external backend uses a provider-scoped Mod socket directory and delegates idle reaping to the Host Provider. The Adapter still serves the Mod socket for the active claim (ADR-0006).
 - An Adapter may Reattach to a Host Session running an older Mod. The Adapter and Mod exchange a protocol version on connect; on mismatch the Adapter waits for the Host Session to go idle and Revives it with the current Mod.

@@ -7,8 +7,5 @@ The provider owns process lifetime and fences writes by claim generation and
 host instance; the Mod still supplies all responses and events (ADR-0003).
 The package does not include a provider.
 
-MCP remains proxied by the Adapter (ADR-0004). Live reclaim with MCP requires
-the same endpoints and route names; a provider can supply a stable loopback
-relay and rebind it to the replacement Adapter's private generation socket.
-Without that capability, the external backend refuses live MCP reclaim rather
-than starting a duplicate host or silently changing its endpoints.
+The provider RPC contract is documented in [External terminal backend](../terminal-backend.md).
+MCP endpoint continuity is a separate capability (ADR-0007).

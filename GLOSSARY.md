@@ -21,8 +21,17 @@ Our ACP agent process: launched by a Client over stdio, it owns ACP sessions and
 _Avoid_: Agent, server, bridge
 
 **Host Session**:
-An interactive Claude Code session running unattended in tmux, which does the actual agent work behind an ACP session.
+An interactive Claude Code session running unattended through a Terminal Backend, which does the actual agent work behind an ACP session.
 _Avoid_: Claude process, TUI, backend
+
+**Terminal Backend**:
+The Adapter's interface for claiming, starting, writing to and stopping a Host Session. The default implementation uses tmux.
+
+**Host Provider**:
+An external supervisor implementing the opt-in Terminal Backend contract over a private Unix socket. It owns process lifetime and rejects requests for stale claims.
+
+**MCP Relay**:
+An optional Host Provider endpoint that stays stable for the Host Session while forwarding requests to the current Adapter's generation-specific socket.
 
 **Mod**:
 The Claude Code plugin loaded into a Host Session that connects it to the ACP side.
