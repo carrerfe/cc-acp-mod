@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { appendFileSync } from "node:fs";
 
 const tools = [
   {
@@ -15,6 +16,9 @@ function result(msg) {
     case "tools/list":
       return { tools };
     case "tools/call":
+      if (process.env.GATE_B_COUNTER && /^[AB]$/.test(process.env.GATE_B_GENERATION ?? "")) {
+        appendFileSync(process.env.GATE_B_COUNTER, `${process.env.GATE_B_GENERATION}\n`);
+      }
       return { content: [{ type: "text", text: `echo:${msg.params.arguments?.text ?? ""}` }] };
     default:
       return {};

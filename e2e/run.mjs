@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { once } from "node:events";
 
 const entry = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 const echoMcp = fileURLToPath(new URL("./echo-mcp.mjs", import.meta.url));
@@ -31,8 +33,10 @@ class AdapterClient {
     if (msg.method === "session/update") this.updates.push(msg.params.update);
     else if (msg.method === "session/request_permission") {
       this.permissions.push(msg.params);
-      const allow = msg.params.options.find((o) => o.kind.startsWith("allow")) ?? msg.params.options[0];
-      this.#send({ id: msg.id, result: { outcome: { outcome: "selected", optionId: allow.optionId } } });
+      const allow = msg.params.options.find((o) => o.kind === "allow_once");
+      this.#send({ id: msg.id, result: { outcome: allow
+        ? { outcome: "selected", optionId: allow.optionId }
+        : { outcome: "cancelled" } } });
     } else if (msg.method && msg.id !== undefined) {
       this.#send({ id: msg.id, error: { code: -32601, message: "unsupported by e2e client" } });
     } else if (msg.id !== undefined) {
@@ -62,9 +66,11 @@ class AdapterClient {
       .join("");
   }
 
-  stop() {
-    this.child.kill("SIGTERM");
-    return new Promise((resolve) => this.child.once("exit", resolve));
+  async stop(signal = "SIGTERM") {
+    if (this.child.exitCode !== null || this.child.signalCode) return [];
+    const exited = once(this.child, "exit");
+    this.child.kill(signal);
+    return exited;
   }
 }
 
@@ -83,6 +89,71 @@ function assert(cond, message) {
   if (!cond) throw new Error(message);
 }
 const say = (text) => [{ type: "text", text }];
+
+async function checkMcpReclaim() {
+  assert(process.env.CC_ACP_SUBSCRIPTION_LAB === "1", "approved subscription lab required");
+  const run = promisify(execFile);
+  const { stdout } = await run("claude", ["auth", "status", "--json"]);
+  const auth = JSON.parse(stdout);
+  assert(auth.loggedIn && auth.apiProvider === "firstParty" && auth.subscriptionType && !auth.apiKeySource, "subscription route not verified");
+  process.env.CC_ACP_STABLE_MCP = "1";
+  const cwd = await mkdtemp(join(tmpdir(), "cc-acp-reclaim-"));
+  await mkdir(join(cwd, ".claude"));
+  await writeFile(join(cwd, ".claude/settings.json"), JSON.stringify({
+    permissions: { defaultMode: "default", disableBypassPermissionsMode: "disable" },
+  }));
+  const counter = join(cwd, "fixture-count");
+  const mcpServers = (generation) => [{ name: "echo", command: process.execPath, args: [echoMcp], env: [
+    { name: "GATE_B_COUNTER", value: counter }, { name: "GATE_B_GENERATION", value: generation },
+  ] }];
+  let client = new AdapterClient();
+  let sessionId;
+  let phase = "start";
+  const initialize = () => client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+  const pane = async () => (await run("tmux", ["-L", "cc-acp", "list-panes", "-t", `=cc-acp-${sessionId}`, "-F", "#{pane_id}:#{pane_pid}"])).stdout.trim();
+  const prompt = async (text) => {
+    client.updates.length = 0;
+    const turn = await client.request("session/prompt", { sessionId, prompt: say(
+      `Call the echo MCP server's echo tool with text ${text}. Report its actual result. Do not use any other tool.`,
+    ) }, TURN_TIMEOUT_MS);
+    assert(turn.stopReason === "end_turn" && client.agentText().includes(`echo:${text}`), "MCP turn failed");
+  };
+  try {
+    await initialize();
+    ({ sessionId } = await client.request("session/new", { cwd, mcpServers: mcpServers("A") }, 120_000));
+    const originalPane = await pane();
+    assert(/%\d+:\d+/.test(originalPane), "expected a lab pane");
+    phase = "baseline turn";
+    await prompt("before-reclaim");
+    assert(await readFile(counter, "utf8") === "A\n", "original fixture generation missing");
+    console.log("baseline MCP turn reached fixture A");
+
+    phase = "reclaim";
+    const [, signal] = await client.stop("SIGKILL");
+    assert(signal === "SIGKILL" && await pane() === originalPane, "host did not survive adapter-only SIGKILL");
+    client = new AdapterClient();
+    await initialize();
+    await client.request("session/load", { sessionId, cwd, mcpServers: mcpServers("B") }, 120_000);
+    assert(await pane() === originalPane, "reclaim replaced the CLI pane");
+
+    phase = "post-crash turn";
+    await prompt("after-reclaim");
+    assert(await readFile(counter, "utf8") === "A\nB\n", "replacement fixture generation missing");
+    console.log("same CLI reclaimed after SIGKILL; real MCP turn reached fixture B");
+    await client.request("session/close", { sessionId });
+    sessionId = undefined;
+  } catch {
+    throw new Error(`bounded MCP test stopped at ${phase}`);
+  } finally {
+    await client.stop();
+    if (sessionId) await run("tmux", ["-L", "cc-acp", "kill-session", "-t", `cc-acp-${sessionId}`]).catch(() => {});
+  }
+}
+
+if (process.argv.includes("--mcp-reclaim-only")) {
+  await checkMcpReclaim();
+  process.exit(0);
+}
 
 const cwd = await mkdtemp(join(tmpdir(), "cc-acp-e2e-"));
 await writeFile(join(cwd, "hello.txt"), "e2e-file-contents\n");
@@ -158,6 +229,7 @@ await step("MCP tool call via proxy", async () => {
 });
 
 await step("restart and session/load", async () => {
+  await client.request("session/close", { sessionId });
   await client.stop();
   client = new AdapterClient();
   await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -168,6 +240,7 @@ await step("restart and session/load", async () => {
   assert(client.agentText().includes("PONG"), "context lost across load");
 });
 
+if (sessionId) await client.request("session/close", { sessionId }).catch(() => {});
 await client.stop();
 const failed = results.filter((r) => !r.ok).length;
 console.log(`\n${results.length - failed}/${results.length} passed`);
