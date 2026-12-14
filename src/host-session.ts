@@ -76,7 +76,7 @@ export async function launchHostSession(opts: {
   const mode = new ModeTracker(modes.initialMode);
   const terminal = await backend.claim(opts.sessionId);
   const dir = terminal.channelDirectory ?? socketDir(env);
-  const channel = new SessionChannel(join(dir, `${opts.sessionId}.sock`), undefined, opts.sessionId);
+  const channel = new SessionChannel(join(dir, `${opts.sessionId}.sock`), undefined, opts.sessionId, backend.requiresTrustedDirectory);
   channel.onEvent = (event) => opts.onEvent(event, mode);
   channel.onDisplaced = opts.onDisplaced ?? (() => {});
   let started = false;

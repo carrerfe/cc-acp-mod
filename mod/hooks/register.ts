@@ -517,6 +517,7 @@ export const register: Register = (on) => {
   })
 
   on('classic.PermissionRequest', async ($: any, e: any, next: any) => {
+    if (controlSocket && e.tool_name !== 'AskUserQuestion') return next(e)
     reportMode($, e)
     const input = e.tool_input
     if (e.tool_name === 'AskUserQuestion' && Array.isArray(input?.questions)) {

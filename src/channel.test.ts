@@ -37,6 +37,25 @@ test("socket is created with mode 0600", async () => {
   expect((await stat(channel.path)).mode & 0o777).toBe(0o600);
 });
 
+test("classic plugin hook routes a permission to the bound session and relays only its answer", async () => {
+  await channel.close();
+  channel = new SessionChannel(channel.path, 100, "s", true);
+  await channel.listen();
+  await call("POST", "/hello", { protocolVersion: 1, sessionId: "s", modVersion: "0.1.0" });
+  const event = { session_id: "s", hook_event_name: "PermissionRequest", tool_name: "Bash",
+    tool_input: { command: "printf fixture" } };
+  expect((await call("POST", "/hook/permission", { ...event, session_id: "foreign" })).status).toBe(403);
+  const seen: ModEvent[] = [];
+  channel.onEvent = (event) => {
+    seen.push(event);
+    if (event.type === "permission_request") channel.answerPermission(event.requestId, "reject");
+  };
+  const result = await call("POST", "/hook/permission", event);
+  expect(result.status).toBe(200);
+  expect(JSON.parse(result.body)).toEqual({ decision: "reject" });
+  expect(seen).toMatchObject([{ type: "permission_request", tool: "Bash", input: event.tool_input }]);
+});
+
 test("an owned Mod channel refuses a second listener and a foreign hello", async () => {
   await channel.close();
   channel = new SessionChannel(channel.path, 100, "s");
