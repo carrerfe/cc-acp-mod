@@ -62,10 +62,9 @@ interface Session {
   taskPlan: TaskPlan;
   tools: Map<string, { tool: string; input: Record<string, unknown> }>;
   current?: QueuedPrompt;
-  dialogWatch?: NodeJS.Timeout;
+  hostWatch?: NodeJS.Timeout;
   cancelWatch?: NodeJS.Timeout;
-  checkingDialog?: boolean;
-  lastTurnProgress?: number;
+  checkingHost?: boolean;
   stopping?: boolean;
   turnUsage?: acp.Usage;
   models: ModelInfo[];
@@ -92,7 +91,6 @@ const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const FAST_VALUES = ["off", "on"];
 const SET_CONFIG_TIMEOUT_MS = 30_000;
 const CANCEL_GRACE_MS = 3_000;
-const NO_PROGRESS_MS = 10 * 60_000;
 export const HOLD_CAP_MS = 10 * 60_000;
 export const HOLD_GRACE_MS = 5_000;
 
@@ -469,25 +467,19 @@ export class CcAcpAgent {
     session.host.channel.send({ type: "prompt", text: next.text });
     const terminal = session.host.terminal;
     if (terminal?.startupStatus) {
-      session.lastTurnProgress = Date.now();
-      session.dialogWatch = setInterval(() => {
-        if (session.checkingDialog || session.current !== next || session.stopping) return;
-        if (session.pendingPermissions.size === 0 && Date.now() - session.lastTurnProgress! >= NO_PROGRESS_MS) {
-          void this.stopBlockedTurn(session, "Claude Code reported no turn progress for 10 minutes. A terminal dialog or stalled tool may be blocking it. Restart this chat to resume.");
-          return;
-        }
-        session.checkingDialog = true;
+      session.hostWatch = setInterval(() => {
+        if (session.checkingHost || session.current !== next || session.stopping) return;
+        session.checkingHost = true;
         void terminal.startupStatus!().then((status) => {
           if (session.current !== next || session.stopping) return;
-          if ((status.startupIssue === "interactive-dialog" && session.tools.size > 0) || status.startupIssue === "mcp-approval") {
-            if (session.pendingPermissions.size > 0) return;
-            void this.stopBlockedTurn(session, "Claude Code opened a terminal-only dialog. No approval was sent. Restart the chat and review the project permissions or plugin configuration.");
-          } else if (status.state === "exited" || status.state === "absent") {
+          // PTY classifications are historical hints, not evidence of a
+          // currently blocked host, even after an ACP permission closes.
+          if (status.state === "exited" || status.state === "absent") {
             void this.stopBlockedTurn(session, "Claude Code exited before the turn finished. Restart this chat to resume.");
           }
-        }).catch(() => {}).finally(() => { session.checkingDialog = false; });
+        }).catch(() => {}).finally(() => { session.checkingHost = false; });
       }, 500);
-      session.dialogWatch.unref();
+      session.hostWatch.unref();
     }
   }
 
@@ -498,9 +490,9 @@ export class CcAcpAgent {
   }
 
   private clearTurnWatch(session: Session): void {
-    clearInterval(session.dialogWatch);
+    clearInterval(session.hostWatch);
     clearTimeout(session.cancelWatch);
-    session.dialogWatch = session.cancelWatch = undefined;
+    session.hostWatch = session.cancelWatch = undefined;
   }
 
   private async stopBlockedTurn(session: Session, message: string, cancel = false): Promise<void> {
@@ -662,11 +654,6 @@ export class CcAcpAgent {
 
   private async onEvent(sessionId: string, event: ModEvent, mode: ModeTracker): Promise<void> {
     const session = this.sessions.get(sessionId);
-    if (session?.current && (event.type === "chunk" || event.type === "tool_started" ||
-        event.type === "tool_finished" || event.type === "permission_request" ||
-        event.type === "turn_started" || event.type === "background_agents")) {
-      session.lastTurnProgress = Date.now();
-    }
     if (session?.hold) this.armHoldCap(session);
     if (event.type === "mode") {
       if (mode.update(event.mode)) {
