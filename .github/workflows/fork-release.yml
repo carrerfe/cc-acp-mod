@@ -1,0 +1,62 @@
+name: Fork Release
+on:
+  push:
+    tags:
+      - 'v*-carrerfe.*'
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.repository == 'carrerfe/cc-acp-mod'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify package and tag
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from "node:fs";
+          const { name, version } = JSON.parse(readFileSync("package.json"));
+          if (name !== "@carrerfe/cc-acp" ||
+              !/^\d+\.\d+\.\d+-carrerfe\.[1-9]\d*$/.test(version) ||
+              process.env.GITHUB_REF_NAME !== `v${version}`) {
+            throw new Error("Fork release tag must match @carrerfe/cc-acp's package version");
+          }
+          JS
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Pack and checksum
+        id: pack
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          asset="carrerfe-cc-acp-${version}.tgz"
+          mkdir release
+          npm pack --ignore-scripts --pack-destination release
+          (
+            cd release
+            sha256sum "$asset" > "$asset.sha256"
+          )
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: release/${{ steps.pack.outputs.asset }}
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.pack.outputs.asset }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "release/$ASSET" "release/$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "$GITHUB_REF_NAME" --generate-notes

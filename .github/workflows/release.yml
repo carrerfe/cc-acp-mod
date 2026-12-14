@@ -5,6 +5,7 @@ on:
       - main
 jobs:
   release-please:
+    if: github.repository == 'mintopia/cc-acp-mod'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,7 +23,7 @@ jobs:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
   publish:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: github.repository == 'mintopia/cc-acp-mod' && needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -42,7 +43,7 @@ jobs:
       - run: npm publish
   back-merge:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: github.repository == 'mintopia/cc-acp-mod' && needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write

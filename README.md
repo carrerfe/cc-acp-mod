@@ -1,5 +1,24 @@
 # cc-acp
 
+## About this fork
+
+This MIT-licensed fork builds on [mintopia/cc-acp-mod](https://github.com/mintopia/cc-acp-mod)
+by Jessica Smith. It adds an optional supervised terminal backend and MCP
+endpoint continuity for compatible providers. tmux remains the default;
+the backend changes are offered upstream.
+
+The fork package is `@carrerfe/cc-acp`; the executable is still `cc-acp`.
+Fork version tags trigger GitHub Actions to test and build the package,
+attest its build provenance, and attach the `.tgz` and SHA-256 checksum to
+a [GitHub Release](https://github.com/carrerfe/cc-acp-mod/releases).
+The workflow does not publish to npm. After downloading both files:
+
+```sh
+sha256sum -c carrerfe-cc-acp-0.3.0-carrerfe.1.tgz.sha256
+gh attestation verify carrerfe-cc-acp-0.3.0-carrerfe.1.tgz --repo carrerfe/cc-acp-mod
+npm install -g ./carrerfe-cc-acp-0.3.0-carrerfe.1.tgz
+```
+
 An [Agent Client Protocol](https://agentclientprotocol.com) (ACP) agent for Claude Code. It drives a real interactive `claude` session, in tmux by default, instead of using the Claude Agent SDK. A bundled Mod reports session events back to the Adapter, so cc-acp installs nothing into `~/.claude`. It aims to match the feature set of the Reference Adapter (Zed's `claude-agent-acp`). See [ADR-0001](docs/adr/0001-interactive-cli-in-tmux-not-agent-sdk.md) for why it works this way.
 
 ## Features
@@ -51,24 +70,24 @@ cc-acp next to the Reference Adapter, `@agentclientprotocol/claude-agent-acp` 0.
 
 ## Quick start
 
-Nothing to install. Run it with:
+After verifying and installing the fork tarball as described above, run:
 
 ```sh
-npx --yes @mintopia/cc-acp
+cc-acp
 ```
 
 `cc-acp --version` prints the version. The Adapter speaks ACP over stdio, so you normally let a Client launch it.
 
 ## Client configuration
 
-Set the Client's agent command to `npx --yes @mintopia/cc-acp` with the stdio transport.
+Set the Client's agent command to `cc-acp` with the stdio transport.
 
-For Harmonic, set the Claude harness command to `npx --yes @mintopia/cc-acp`. Nothing else needs changing.
+For Harmonic, set the Claude harness command to `cc-acp`. Nothing else needs changing.
 
 For a generic ACP Client, use:
 
 ```json
-{ "command": "npx", "args": ["--yes", "@mintopia/cc-acp"] }
+{ "command": "cc-acp", "args": [] }
 ```
 
 ## Configuration

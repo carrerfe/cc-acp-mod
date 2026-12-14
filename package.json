@@ -1,11 +1,11 @@
 {
-  "name": "@mintopia/cc-acp",
-  "version": "0.3.0",
+  "name": "@carrerfe/cc-acp",
+  "version": "0.3.0-carrerfe.1",
   "description": "ACP agent for Claude Code that drives an interactive session in tmux",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mintopia/cc-acp-mod.git"
+    "url": "git+https://github.com/carrerfe/cc-acp-mod.git"
   },
   "type": "module",
   "bin": {
