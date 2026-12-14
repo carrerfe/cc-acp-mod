@@ -289,6 +289,8 @@ function runCommand(
     pendingQuestions.delete(command.requestId)
   } else if (command.type === 'cancel') {
     pendingCommand?.(undefined, 'aborted')
+    for (const resolve of pendingQuestions.values()) resolve(null)
+    pendingQuestions.clear()
     void $.turn.abort().catch(() => {})
   } else if (command.type === 'set_model' && command.id !== undefined) {
     void $.command
@@ -515,6 +517,7 @@ export const register: Register = (on) => {
   })
 
   on('classic.PermissionRequest', async ($: any, e: any, next: any) => {
+    if (controlSocket && e.tool_name !== 'AskUserQuestion') return next(e)
     reportMode($, e)
     const input = e.tool_input
     if (e.tool_name === 'AskUserQuestion' && Array.isArray(input?.questions)) {

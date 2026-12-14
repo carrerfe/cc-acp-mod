@@ -37,6 +37,10 @@ An optional Host Provider endpoint that stays stable for the Host Session while 
 The Claude Code plugin loaded into a Host Session that connects it to the ACP side.
 _Avoid_: Plugin, extension, hook
 
+**Client Permission Hook**:
+A standard Claude Code plugin hook that forwards external Host Session approval
+requests to the Adapter when the in-process hook is unavailable.
+
 **Reattach**:
 Resuming an ACP session by reconnecting to its Host Session that is still running.
 _Avoid_: Reconnect

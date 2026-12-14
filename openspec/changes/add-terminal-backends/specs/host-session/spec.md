@@ -23,3 +23,15 @@ interpret an unsuccessful transcript lookup as an empty session.
 #### Scenario: Provider reports an MCP approval blocker
 - **WHEN** startup is waiting for the Mod and the provider reports `mcp-approval`
 - **THEN** the Adapter reports the blocker to the Client without approving the dialog
+
+### Requirement: Structured external permissions and bounded cancellation
+The Adapter SHALL forward external standard permission hooks as ACP requests
+without bypassing the host's permission checks.
+
+#### Scenario: The runtime suppresses in-process permission hooks
+- **WHEN** a standard plugin hook receives a permission request for the bound session
+- **THEN** it relays the request to the Client and returns only the Client's decision
+
+#### Scenario: Cancellation is unacknowledged
+- **WHEN** the external host does not settle a cancelled turn after the grace period
+- **THEN** the Adapter stops the claimed host and signals that a restart is required without sending queued input to it

@@ -11,7 +11,7 @@ const hostModes = () => {
   return { modes, mode: new ModeTracker(modes.initialMode) };
 };
 
-function harness() {
+function harness(startupStatus?: () => Promise<{ state: string; startupIssue?: string }>) {
   const sent: Command[] = [];
   const updates: unknown[] = [];
   const modes = resolveModes([], {}, false);
@@ -25,6 +25,7 @@ function harness() {
     enter: vi.fn(async () => {}),
     shiftTab: vi.fn(async () => {}),
     typeCommand: vi.fn(async (_text: string) => {}),
+    startupStatus,
   };
   const launch: HostLauncher = async ({ sessionId, onEvent }) => {
     emit = (e) => onEvent(e, mode);
@@ -57,6 +58,46 @@ test("session/cancel aborts the running turn and the prompt resolves cancelled",
   expect(h.sent).toEqual([{ type: "prompt", text: "a" }, { type: "cancel" }]);
   h.emit({ type: "turn_completed", reason: "aborted" });
   expect(await p).toEqual({ stopReason: "cancelled" });
+});
+
+test("a terminal-only permission dialog stops the external host without approval", async () => {
+  vi.useFakeTimers();
+  const h = harness(async () => ({ state: "running", startupIssue: "interactive-dialog" }));
+  try {
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    const failure = expect(h.agent.prompt(promptOf(sessionId, "a"))).rejects.toThrow("terminal-only dialog");
+    h.emit({ type: "tool_started", tool: "Bash", toolUseId: "pending-dialog", input: {} });
+    await vi.advanceTimersByTimeAsync(500);
+    await failure;
+    expect(h.terminal.stop).toHaveBeenCalledOnce();
+    expect(h.terminal.enter).not.toHaveBeenCalled();
+    await expect(h.agent.prompt(promptOf(sessionId, "b"))).rejects.toThrow("Restart");
+  } finally {
+    await h.agent.close();
+    vi.useRealTimers();
+  }
+});
+
+test("external Stop fences an unresponsive host and does not send its queued turn", async () => {
+  vi.useFakeTimers();
+  const h = harness(async () => ({ state: "running" }));
+  try {
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    const first = h.agent.prompt(promptOf(sessionId, "a"));
+    h.emit({ type: "tool_started", tool: "Bash", toolUseId: "pending-tool", input: {} });
+    const queued = expect(h.agent.prompt(promptOf(sessionId, "b"))).rejects.toThrow("Restart");
+    await h.agent.cancel({ sessionId });
+    await h.agent.cancel({ sessionId });
+    await vi.advanceTimersByTimeAsync(3000);
+    await expect(first).resolves.toEqual({ stopReason: "cancelled", _meta: { cliHostNeedsRestart: true } });
+    await queued;
+    expect(h.sent).toEqual([{ type: "prompt", text: "a" }, { type: "cancel" }]);
+    expect(h.terminal.stop).toHaveBeenCalledOnce();
+    expect(h.updates).toContainEqual({ sessionUpdate: "tool_call_update", toolCallId: "pending-tool", status: "failed" });
+  } finally {
+    await h.agent.close();
+    vi.useRealTimers();
+  }
 });
 
 test("turn_completed max_tokens resolves the prompt with stopReason max_tokens", async () => {
