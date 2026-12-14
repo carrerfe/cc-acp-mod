@@ -1,7 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import { createServer } from "node:http";
 import type * as acp from "@agentclientprotocol/sdk";
-import * as tmux from "./tmux.js";
 import { CcAcpAgent, type HostLauncher } from "./agent.js";
 import { ModeTracker } from "./host-session.js";
 import { resolveModes } from "./modes.js";
@@ -18,12 +17,22 @@ function harness() {
   const modes = resolveModes([], {}, false);
   const mode = new ModeTracker(modes.initialMode);
   let emit!: (e: ModEvent) => void;
+  const terminal = {
+    running: false,
+    start: vi.fn(async () => {}),
+    stop: vi.fn(async () => {}),
+    release: vi.fn(async () => {}),
+    enter: vi.fn(async () => {}),
+    shiftTab: vi.fn(async () => {}),
+    typeCommand: vi.fn(async (_text: string) => {}),
+  };
   const launch: HostLauncher = async ({ sessionId, onEvent }) => {
     emit = (e) => onEvent(e, mode);
     return {
       sessionId,
       modes,
       mode,
+      terminal,
       channel: {
         send: (c) => {
           sent.push(c);
@@ -34,7 +43,7 @@ function harness() {
   };
   const probeReports: string[] = [];
   const agent = new CcAcpAgent({ sessionUpdate: async (u) => void updates.push(u.update) }, "0", launch);
-  return { agent, sent, updates, probeReports, emit: (e: ModEvent) => emit(e) };
+  return { agent, sent, updates, probeReports, terminal, emit: (e: ModEvent) => emit(e) };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -357,18 +366,18 @@ test("initialize advertises http and sse MCP support", async () => {
 });
 
 test("Host Session is launched with proxy endpoints, never the Client's URLs", async () => {
-  let launched: Parameters<HostLauncher>[0] | undefined;
+  let launched: Record<string, { url: string }> | undefined;
   const agent = new CcAcpAgent({ sessionUpdate: async () => {} }, "0", async (opts) => {
-    launched = opts;
+    launched = (await opts.prepareMcp!()).servers;
     return { sessionId: opts.sessionId, ...hostModes(), channel: { send: () => {}, close: async () => {} } };
   });
   await agent.newSession({
     cwd: "/",
     mcpServers: [{ type: "http", name: "harmonic", url: "https://upstream.example/mcp", headers: [{ name: "authorization", value: "Bearer secret" }] }],
   });
-  const url = launched!.mcpServers!.harmonic!.url;
+  const url = launched!.harmonic!.url;
   expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\//);
-  expect(JSON.stringify(launched!.mcpServers)).not.toMatch(/upstream\.example|secret/);
+  expect(JSON.stringify(launched)).not.toMatch(/upstream\.example|secret/);
   await agent.close();
 });
 
@@ -386,7 +395,7 @@ test("Reattach to a live Host Session swaps MCP credentials without relaunching"
   let proxyUrl = "";
   const agent = new CcAcpAgent({ sessionUpdate: async () => {} }, "0", async (opts) => {
     launches++;
-    proxyUrl = opts.mcpServers!.harmonic!.url;
+    proxyUrl = (await opts.prepareMcp!()).servers.harmonic!.url;
     return { sessionId: opts.sessionId, ...hostModes(), channel: { send: () => {}, close: async () => {} } };
   });
   const call = () => fetch(proxyUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
@@ -531,9 +540,8 @@ test("session/new reports the mode catalogue and current mode", async () => {
 test("session/set_mode probes the Mod after each Shift+Tab and emits current_mode_update", async () => {
   const h = harness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  vi.spyOn(tmux, "pressShiftTab").mockResolvedValue();
   const typed: string[] = [];
-  vi.spyOn(tmux, "typeCommand").mockImplementation(async (_id, text) => {
+  h.terminal.typeCommand.mockImplementation(async (text) => {
     typed.push(text);
     h.emit({ type: "mode", mode: h.probeReports.shift()! });
   });

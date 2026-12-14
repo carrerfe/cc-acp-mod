@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { promisify } from "node:util";
-
-export const run = promisify(execFile);
+import { randomUUID } from "node:crypto";
+import { run } from "./process.js";
+import type { TerminalBackend } from "./terminal-backend.js";
 
 export const TMUX_SOCKET = "cc-acp";
 
@@ -15,7 +14,7 @@ const FORWARDED_ENV = /^(ANTHROPIC_|CLAUDE_|CC_ACP_|IS_SANDBOX$|MAX_THINKING_TOK
 export function forwardedEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined && FORWARDED_ENV.test(key)) out[key] = value;
+    if (value !== undefined && FORWARDED_ENV.test(key) && !/^CC_ACP_(HOST_|MOD_)/.test(key)) out[key] = value;
   }
   return out;
 }
@@ -25,16 +24,19 @@ export async function startSession(opts: {
   cwd: string;
   argv: string[];
   env: Record<string, string>;
-}): Promise<void> {
+}): Promise<string> {
   const envArgs = Object.entries(opts.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
-  await tmux(
-    "new-session", "-d",
+  const { stdout } = await tmux(
+    "new-session", "-d", "-P", "-F", "#{session_id}",
     "-s", sessionName(opts.sessionId),
     "-c", opts.cwd,
     "-x", "200", "-y", "50",
     ...envArgs,
     "--", ...opts.argv,
   );
+  const target = stdout.trim();
+  if (!/^\$\d+$/.test(target)) throw new Error("tmux did not report a session instance");
+  return target;
 }
 
 export async function pressShiftTab(sessionId: string): Promise<void> {
@@ -62,3 +64,43 @@ export async function hasSession(sessionId: string): Promise<boolean> {
     () => false,
   );
 }
+
+export async function checkTmux(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  try {
+    await run("tmux", ["-V"], { env });
+  } catch {
+    throw new Error("tmux is required by cc-acp but was not found on PATH");
+  }
+}
+
+export const tmuxBackend: TerminalBackend = {
+  check: checkTmux,
+  async claim(sessionId) {
+    const running = await hasSession(sessionId);
+    const marker = running
+      ? await tmux("show-environment", "-t", `=${sessionName(sessionId)}`, "CC_ACP_MCP_CONFIGURED").then(
+        ({ stdout }) => stdout.trim(), () => undefined)
+      : undefined;
+    const port = /^CC_ACP_MCP_CONFIGURED=([1-9]\d{0,4})$/.exec(marker ?? "");
+    return {
+      running,
+      mcpConfigured: marker === "CC_ACP_MCP_CONFIGURED=0" ? false : undefined,
+      mcpPort: port && Number(port[1]) <= 65535 ? Number(port[1]) : undefined,
+      async start(opts) {
+        const instance = randomUUID();
+        const target = await startSession({ sessionId, ...opts, env: { ...opts.env, CC_ACP_TMUX_INSTANCE: instance } });
+        try {
+          await tmux("set-option", "-t", target, "@cc-acp-instance", instance);
+        } catch (err) {
+          await tmux("kill-session", "-t", target).catch(() => {});
+          throw err;
+        }
+      },
+      stop: () => killSession(sessionId),
+      release: async () => {},
+      enter: () => sendEnter(sessionId),
+      shiftTab: () => pressShiftTab(sessionId),
+      typeCommand: (text) => typeCommand(sessionId, text),
+    };
+  },
+};

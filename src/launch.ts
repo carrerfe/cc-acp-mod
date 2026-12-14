@@ -1,6 +1,6 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { claudeConfigFile } from "./paths.js";
-import { run } from "./tmux.js";
+import { run } from "./process.js";
 
 export const MIN_CLAUDE_VERSION = "2.1.293";
 
@@ -22,15 +22,7 @@ export async function checkClaudeVersion(executable: string, env: NodeJS.Process
   }
 }
 
-export async function checkTmux(env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  try {
-    await run("tmux", ["-V"], { env });
-  } catch {
-    throw new Error("tmux is required by cc-acp but was not found on PATH");
-  }
-}
-
-export async function trustDirectory(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function trustDirectory(cwd: string, env: NodeJS.ProcessEnv = process.env, requireExisting = false): Promise<void> {
   const file = claudeConfigFile(env);
   let config: { projects?: Record<string, Record<string, unknown>> } = {};
   try {
@@ -41,6 +33,7 @@ export async function trustDirectory(cwd: string, env: NodeJS.ProcessEnv = proce
   config.projects ??= {};
   const project = (config.projects[cwd] ??= {});
   if (project.hasTrustDialogAccepted === true) return;
+  if (requireExisting) throw new Error("External terminal backend requires a trusted working directory");
   project.hasTrustDialogAccepted = true;
   const tmp = `${file}.cc-acp-${process.pid}`;
   await writeFile(tmp, JSON.stringify(config, null, 2), { mode: 0o600 });

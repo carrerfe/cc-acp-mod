@@ -1,6 +1,8 @@
-import { chmod, mkdir, rm, stat } from "node:fs/promises";
+import { chmod, lstat, mkdir, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
+import { createConnection, createServer as createNetServer, type Server as NetServer } from "node:net";
+import { createHash } from "node:crypto";
 import { json } from "node:stream/consumers";
 import { POLL_WINDOW_MS, type Command, type Hello, type ModEvent, type PermissionDecision } from "./protocol.js";
 
@@ -24,6 +26,7 @@ type Waiter = { resolve: (cmd: Command | null) => void; timer: NodeJS.Timeout };
 
 export class SessionChannel {
   private server?: Server;
+  private lock?: NetServer;
   private helloResolve!: (hello: Hello) => void;
   private helloPromise: Promise<Hello>;
   private turnActive = false;
@@ -42,7 +45,7 @@ export class SessionChannel {
   private received = 0;
   private readonly bufferedWaiters: Array<(value: void) => void> = [];
 
-  constructor(readonly path: string, private readonly pollWindowMs = POLL_WINDOW_MS) {
+  constructor(readonly path: string, private readonly pollWindowMs = POLL_WINDOW_MS, private readonly sessionId?: string) {
     this.helloPromise = new Promise((resolve) => (this.helloResolve = resolve));
   }
 
@@ -64,7 +67,38 @@ export class SessionChannel {
   }
 
   async listen(): Promise<void> {
+    if (process.platform === "linux" && Buffer.byteLength(this.path) >= 108) {
+      throw new Error("Mod socket path exceeds the Linux Unix socket limit");
+    }
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+    if (this.sessionId) {
+      if (process.platform === "linux") {
+        const lock = createNetServer((socket) => socket.destroy());
+        const key = createHash("sha256").update(this.path).digest("hex");
+        await new Promise<void>((resolve, reject) => {
+          lock.once("error", reject);
+          lock.listen(`\0cc-acp-${process.getuid?.()}-${key}`, resolve);
+        });
+        this.lock = lock;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const probe = createConnection(this.path);
+        probe.setTimeout(500, () => probe.destroy(new Error("Could not establish Mod socket ownership")));
+        probe.once("connect", () => {
+          probe.destroy();
+          reject(new Error("Mod socket already has a live owner"));
+        });
+        probe.once("error", (err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT" || err.code === "ECONNREFUSED") resolve();
+          else reject(err);
+        });
+      });
+      const stale = await lstat(this.path).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return undefined;
+        throw err;
+      });
+      if (stale && !stale.isSocket()) throw new Error("Mod socket path is not a socket");
+    }
     await rm(this.path, { force: true });
     this.server = createServer((req, res) => void this.handle(req, res));
     await new Promise<void>((resolve, reject) => {
@@ -146,11 +180,12 @@ export class SessionChannel {
     this.waiter = undefined;
     if (this.displaced) {
       this.server?.unref();
+      this.lock?.close();
       return;
     }
     this.server?.closeAllConnections();
     await new Promise<void>((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
-    await rm(this.path, { force: true });
+    this.lock?.close();
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -158,6 +193,7 @@ export class SessionChannel {
       if (!this.helloed && req.url !== "/hello") return reply(res, 409);
       if (req.method === "POST" && req.url === "/hello") {
         const hello = await json(req) as Hello;
+        if (this.sessionId !== undefined && hello.sessionId !== this.sessionId) return reply(res, 409);
         this.turnActive = hello.busy === true;
         if (!this.turnActive) for (const done of this.idleWaiters.splice(0)) done(true);
         this.buffered = hello.buffered ?? 0;

@@ -37,6 +37,20 @@ test("socket is created with mode 0600", async () => {
   expect((await stat(channel.path)).mode & 0o777).toBe(0o600);
 });
 
+test("an owned Mod channel refuses a second listener and a foreign hello", async () => {
+  await channel.close();
+  channel = new SessionChannel(channel.path, 100, "s");
+  await channel.listen();
+  const duplicate = new SessionChannel(channel.path, 100, "s");
+  try {
+    await expect(duplicate.listen()).rejects.toThrow(/EADDRINUSE|live owner/);
+    expect((await call("POST", "/hello", { protocolVersion: 1, sessionId: "foreign" })).status).toBe(409);
+    expect((await call("POST", "/hello", { protocolVersion: 1, sessionId: "s" })).status).toBe(204);
+  } finally {
+    await duplicate.close();
+  }
+});
+
 test("hello resolves waitForHello", async () => {
   const hello = { protocolVersion: 1, sessionId: "s", modVersion: "0.1.0" };
   const waiting = channel.waitForHello(1000);

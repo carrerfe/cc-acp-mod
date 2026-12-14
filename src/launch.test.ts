@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { launchHostSession } from "./host-session.js";
-import { checkClaudeVersion, checkTmux, compareVersions, MIN_CLAUDE_VERSION, trustDirectory } from "./launch.js";
+import { checkClaudeVersion, compareVersions, MIN_CLAUDE_VERSION, trustDirectory } from "./launch.js";
+import { checkTmux } from "./tmux.js";
 import { socketPath } from "./paths.js";
 
 test("compareVersions orders semver triples", () => {
@@ -71,7 +72,7 @@ test("checkTmux reports tmux is required when missing", async () => {
 test("launchHostSession times out with a likely-cause error and kills the tmux session", async () => {
   const bin = await fakeBin(
     "tmux",
-    'case "$3" in -V) echo "tmux 3.4";; esac; case "$*" in *kill-session*) echo killed >> "$KILL_LOG";; esac',
+    'case "$*" in *has-session*) exit 1;; *new-session*) echo \'$0\';; *kill-session*) echo killed >> "$KILL_LOG";; esac',
   );
   const claude = await fakeBin("claude", 'echo "99.0.0"');
   const work = await mkdtemp(join(tmpdir(), "cc-acp-work-"));
@@ -82,7 +83,7 @@ test("launchHostSession times out with a likely-cause error and kills the tmux s
     const env = { ...process.env, CLAUDE_CODE_EXECUTABLE: claude.path, CLAUDE_CONFIG_DIR: work, TMPDIR: work };
     await expect(
       launchHostSession({ sessionId: "s1", cwd: work, env, onEvent: () => {}, startupTimeoutMs: 100 }),
-    ).rejects.toThrow(/failed to start.*Likely cause/s);
+    ).rejects.toThrow(/failed to start.*startup dialog/s);
     expect(await readFile(killLog, "utf8")).toContain("killed");
   } finally {
     vi.unstubAllEnvs();

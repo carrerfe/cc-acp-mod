@@ -1,4 +1,4 @@
-import { run } from "./tmux.js";
+import { run } from "./process.js";
 
 export async function claudeLoggedIn(executable = "claude", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   try {

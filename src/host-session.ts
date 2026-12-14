@@ -3,12 +3,13 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { SessionChannel, waitFor } from "./channel.js";
 import type { HostMcpServer } from "./mcp-proxy.js";
-import { checkClaudeVersion, checkTmux, trustDirectory } from "./launch.js";
-import { socketDir, socketPath } from "./paths.js";
+import { checkClaudeVersion, trustDirectory } from "./launch.js";
+import { socketDir } from "./paths.js";
 import { initialModelId } from "./models.js";
 import { PROTOCOL_VERSION, type Hello, type ModEvent } from "./protocol.js";
 import { readPermissionSettings, resolveModes, type ModeCatalogue } from "./modes.js";
-import { forwardedEnv, hasSession, killSession, sendEnter, startSession } from "./tmux.js";
+import type { TerminalBackend, TerminalClaim } from "./terminal-backend.js";
+import { forwardedEnv, tmuxBackend } from "./tmux.js";
 
 export const MOD_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "mod");
 
@@ -17,7 +18,6 @@ export const MODE_PROBE_COMMAND = "cc-acp-probe-mode";
 const STARTUP_TIMEOUT_MS = 60_000;
 const REATTACH_TIMEOUT_MS = 15_000;
 const BUFFERED_DRAIN_TIMEOUT_MS = 5_000;
-const SKEW_IDLE_TIMEOUT_MS = 30_000;
 
 export class ModeTracker {
   private readonly waiters: Array<(mode: string | undefined) => void> = [];
@@ -41,6 +41,7 @@ export interface HostSession {
   steering: boolean;
   modes: ModeCatalogue;
   mode: ModeTracker;
+  terminal: TerminalClaim;
 }
 
 export async function launchHostSession(opts: {
@@ -50,70 +51,87 @@ export async function launchHostSession(opts: {
   env?: NodeJS.ProcessEnv;
   disallowedTools?: string[];
   mcpServers?: Record<string, HostMcpServer>;
+  prepareMcp?: (port?: number) => Promise<{ servers: Record<string, HostMcpServer>; port: number }>;
+  hasMcp?: boolean;
   resume?: boolean;
   forkFrom?: string;
   onEvent: (event: ModEvent, mode: ModeTracker) => void;
   onDisplaced?: () => void;
   startupTimeoutMs?: number;
   reattachTimeoutMs?: number;
-  skewIdleTimeoutMs?: number;
+  backend?: TerminalBackend;
 }): Promise<HostSession> {
   const env = opts.env ?? process.env;
   const executable = env.CLAUDE_CODE_EXECUTABLE || "claude";
-  await checkTmux(env);
+  const backend = opts.backend ?? tmuxBackend;
+  await backend.check(env);
   await checkClaudeVersion(executable, env);
-  await trustDirectory(opts.cwd, env);
+  await trustDirectory(opts.cwd, env, backend.requiresTrustedDirectory);
 
-  const modes = resolveModes(await readPermissionSettings(opts.cwd, env), env);
+  const permissionSettings = await readPermissionSettings(opts.cwd, env);
+  if (backend.requiresTrustedDirectory) permissionSettings.push({ permissions: { disableBypassPermissionsMode: "disable" } });
+  const modes = resolveModes(permissionSettings, env);
   const mode = new ModeTracker(modes.initialMode);
-  const channel = new SessionChannel(socketPath(opts.sessionId, env));
+  const terminal = await backend.claim(opts.sessionId);
+  const dir = terminal.channelDirectory ?? socketDir(env);
+  const channel = new SessionChannel(join(dir, `${opts.sessionId}.sock`), undefined, opts.sessionId);
   channel.onEvent = (event) => opts.onEvent(event, mode);
   channel.onDisplaced = opts.onDisplaced ?? (() => {});
-  await channel.listen();
-
-  if (opts.resume && !opts.forkFrom && (await hasSession(opts.sessionId))) {
-    try {
-      const hello = await channel.waitForHello(opts.reattachTimeoutMs ?? REATTACH_TIMEOUT_MS);
-      await channel.waitForBuffered(BUFFERED_DRAIN_TIMEOUT_MS);
-      if (hello.protocolVersion !== PROTOCOL_VERSION) {
-        if (await channel.waitForIdle(opts.skewIdleTimeoutMs ?? SKEW_IDLE_TIMEOUT_MS)) {
-          await killSession(opts.sessionId);
-          channel.expectHello();
-          throw new Error("Mod protocol version skew");
-        }
-      }
-      return { sessionId: opts.sessionId, channel, steering: hello.steering === true, modes, mode };
-    } catch {
-      await killSession(opts.sessionId);
-    }
-  }
-
-  const argv = [executable, "--plugin-dir", MOD_DIR, ...sessionArgs(opts)];
-  argv.push("--permission-mode", modes.initialMode);
-  if (modes.bypassOffered) argv.push("--allow-dangerously-skip-permissions");
-  argv.push(...modelArgs(env));
-  argv.push(...mcpArgs(opts.mcpServers));
-  argv.push(...addDirArgs(opts.additionalDirectories));
-  if (opts.disallowedTools?.length) argv.push("--disallowed-tools", opts.disallowedTools.join(","));
-
-  let hello: Hello;
+  let started = false;
   try {
-    await startSession({
-      sessionId: opts.sessionId,
-      cwd: opts.cwd,
-      argv,
-      env: { ...forwardedEnv(env), CC_ACP_SOCKET_DIR: socketDir(env), CC_ACP_PROBE_FILE: MOD_PROBE_FILE, CC_ACP_PROBE_COMMAND: MODE_PROBE_COMMAND },
-    });
-    hello = await channel.waitForHello(opts.startupTimeoutMs ?? STARTUP_TIMEOUT_MS);
+    if (terminal.running && (!opts.resume || opts.forkFrom)) throw new Error("Host already running");
+    const wantsMcp = opts.hasMcp || Object.keys(opts.mcpServers ?? {}).length > 0;
+    const reclaimPort = terminal.running && env.CC_ACP_STABLE_MCP === "1" ? terminal.mcpPort : undefined;
+    if (terminal.running && (terminal.mcpConfigured !== false || wantsMcp)
+        && (!reclaimPort || !wantsMcp || !opts.prepareMcp)) {
+      throw new Error("Live reclaim with MCP is not supported; close the host before resuming");
+    }
+    await channel.listen();
+    const mcp = await opts.prepareMcp?.(reclaimPort);
+
+    const argv = [executable, "--plugin-dir", MOD_DIR, ...sessionArgs(opts)];
+    argv.push("--permission-mode", modes.initialMode);
+    if (modes.bypassOffered && !backend.requiresTrustedDirectory) argv.push("--allow-dangerously-skip-permissions");
+    argv.push(...modelArgs(env));
+    argv.push(...mcpArgs(mcp?.servers ?? opts.mcpServers));
+    argv.push(...addDirArgs(opts.additionalDirectories));
+    if (opts.disallowedTools?.length) argv.push("--disallowed-tools", opts.disallowedTools.join(","));
+
+    let hello: Hello;
+    if (terminal.running) {
+      hello = await channel.waitForHello(opts.reattachTimeoutMs ?? REATTACH_TIMEOUT_MS);
+      await channel.waitForBuffered(BUFFERED_DRAIN_TIMEOUT_MS);
+    } else {
+      await terminal.start({
+        cwd: opts.cwd,
+        argv,
+        env: {
+          ...forwardedEnv(env),
+          CC_ACP_SOCKET_DIR: dir,
+          CC_ACP_PROBE_FILE: MOD_PROBE_FILE,
+          CC_ACP_PROBE_COMMAND: MODE_PROBE_COMMAND,
+          CC_ACP_MCP_CONFIGURED: wantsMcp ? String(mcp?.port ?? "legacy") : "0",
+        },
+      });
+      started = true;
+      hello = await channel.waitForHello(opts.startupTimeoutMs ?? STARTUP_TIMEOUT_MS).catch((err) => {
+        throw new Error(`Host Session failed to start: ${err.message}. A startup dialog may be blocking Claude Code or the Mod failed to load.`);
+      });
+    }
+    if (hello.protocolVersion !== PROTOCOL_VERSION) throw new Error("Mod protocol version skew");
+    return { sessionId: opts.sessionId, channel, steering: hello.steering === true, modes, mode, terminal };
   } catch (err) {
-    await killSession(opts.sessionId);
-    await channel.close();
-    throw new Error(
-      `Host Session failed to start: ${(err as Error).message}. ` +
-        `Likely cause: a startup dialog blocked Claude Code or the Mod failed to load.`,
-    );
+    try {
+      if (started) await terminal.stop();
+    } finally {
+      try {
+        await channel.close();
+      } finally {
+        await terminal.release();
+      }
+    }
+    throw err;
   }
-  return { sessionId: opts.sessionId, channel, steering: hello.steering === true, modes, mode };
 }
 
 export function sessionArgs(opts: { sessionId: string; resume?: boolean; forkFrom?: string }): string[] {
@@ -139,9 +157,10 @@ const SET_MODEL_TIMEOUT_MS = 30_000;
 
 /** `/model` mid-conversation opens a confirmation dialog the Mod cannot dismiss, so press Enter until the Mod reports the change. */
 export async function switchModel(
-  host: Pick<HostSession, "sessionId"> & { channel: Pick<HostSession["channel"], "send"> },
+  host: { channel: Pick<HostSession["channel"], "send"> },
   id: string,
   changed: Promise<unknown>,
+  enter: () => Promise<void>,
 ): Promise<void> {
   host.channel.send({ type: "set_model", id });
   const deadline = Date.now() + SET_MODEL_TIMEOUT_MS;
@@ -149,7 +168,7 @@ export async function switchModel(
   void changed.then(() => (done = true));
   while (!done && Date.now() < deadline) {
     await sleep(CONFIRM_AFTER_MS);
-    if (!done) await sendEnter(host.sessionId).catch(() => {});
+    if (!done) await enter().catch(() => {});
   }
   if (!done) throw new Error(`Model did not switch to ${id}`);
 }

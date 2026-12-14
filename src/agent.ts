@@ -1,4 +1,3 @@
-import { socketPath } from "./paths.js";
 import { randomUUID } from "node:crypto";
 import * as acp from "@agentclientprotocol/sdk";
 import { claudeLoggedIn, terminalAuthMethods } from "./auth.js";
@@ -12,7 +11,7 @@ import { TaskPlan, bashOutput, diffContent, planEntries, toolInfo } from "./tool
 import { findTranscript, listTranscripts, readTranscript } from "./transcript.js";
 import { rm } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import { killSession, pressShiftTab, typeCommand } from "./tmux.js";
+import type { TerminalBackend } from "./terminal-backend.js";
 import type { ModEvent, PermissionDecision, SlashCommand, TurnReason } from "./protocol.js";
 
 export interface UpdateSink {
@@ -32,7 +31,10 @@ export type HostLauncher = (opts: {
   forkFrom?: string;
   onEvent: (event: ModEvent, mode: ModeTracker) => void;
   onDisplaced?: () => void;
-}) => Promise<Pick<HostSession, "sessionId" | "modes" | "mode"> & { steering?: boolean; channel: Pick<HostSession["channel"], "send" | "close"> & Partial<Pick<HostSession["channel"], "answerPermission">> }>;
+  backend?: TerminalBackend;
+  prepareMcp?: (port?: number) => Promise<{ servers: Record<string, HostMcpServer>; port: number }>;
+  hasMcp?: boolean;
+}) => Promise<Pick<HostSession, "sessionId" | "modes" | "mode"> & Partial<Pick<HostSession, "steering" | "terminal">> & { channel: Pick<HostSession["channel"], "send" | "close"> & Partial<Pick<HostSession["channel"], "answerPermission">> }>;
 
 interface QueuedPrompt {
   text: string;
@@ -52,6 +54,7 @@ interface Hold {
 type PromptOutcome = { stopReason: acp.StopReason; usage?: acp.Usage };
 
 interface Session {
+  mcpProxy: McpProxy;
   hold?: Hold;
   host: Awaited<ReturnType<HostLauncher>>;
   queue: QueuedPrompt[];
@@ -169,13 +172,14 @@ export class CcAcpAgent {
   private readonly sessions = new Map<string, Session>();
   private formElicitation = false;
   private terminalOutput = false;
-  private readonly mcpProxy = new McpProxy();
+  private readonly starting = new Set<string>();
 
   constructor(
     private readonly client: UpdateSink,
     private readonly version: string,
     private readonly launch: HostLauncher = launchHostSession,
     private readonly loggedIn: () => Promise<boolean> = claudeLoggedIn,
+    private readonly backend?: TerminalBackend,
   ) {}
 
   async initialize(params: acp.InitializeRequest): Promise<acp.InitializeResponse> {
@@ -199,9 +203,10 @@ export class CcAcpAgent {
 
   async loadSession(params: acp.LoadSessionRequest): Promise<acp.LoadSessionResponse> {
     const { sessionId } = params;
+    this.checkSessionId(sessionId);
     for (const update of await readTranscript(sessionId, process.env)) await this.client.sessionUpdate({ sessionId, update });
     const live = this.sessions.get(sessionId);
-    if (live) this.mcpProxy.setClient(sessionId, params.mcpServers);
+    if (live) live.mcpProxy.setClient(sessionId, params.mcpServers);
     const session = live ?? (await this.startSession(sessionId, params.cwd, params.mcpServers, true, undefined, params.additionalDirectories));
     return this.reattach(session, live);
   }
@@ -212,6 +217,7 @@ export class CcAcpAgent {
 
   async resumeSession(params: acp.ResumeSessionRequest): Promise<acp.ResumeSessionResponse> {
     const { sessionId } = params;
+    this.checkSessionId(sessionId);
     const live = this.sessions.get(sessionId);
     const session = live ?? (await this.startSession(sessionId, params.cwd, params.mcpServers ?? [], true, undefined, params.additionalDirectories));
     return this.reattach(session, live);
@@ -229,6 +235,7 @@ export class CcAcpAgent {
   }
 
   async deleteSession(params: acp.DeleteSessionRequest): Promise<acp.DeleteSessionResponse> {
+    this.checkSessionId(params.sessionId);
     await this.release(params.sessionId);
     const file = await findTranscript(params.sessionId, process.env);
     if (file) await rm(file, { force: true });
@@ -237,16 +244,21 @@ export class CcAcpAgent {
 
   private async release(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId);
-    if (session) await this.displaced(sessionId);
-    await killSession(sessionId);
-    await rm(socketPath(sessionId, process.env), { force: true });
+    if (!session) return;
+    await session.host.terminal?.stop();
+    await this.displaced(sessionId);
   }
 
   async forkSession(params: acp.ForkSessionRequest): Promise<acp.ForkSessionResponse> {
+    this.checkSessionId(params.sessionId);
     const sessionId = randomUUID();
     const session = await this.startSession(sessionId, params.cwd, params.mcpServers ?? [], false, params.sessionId, params.additionalDirectories);
     for (const update of await readTranscript(params.sessionId, process.env)) await this.client.sessionUpdate({ sessionId, update });
     return { sessionId, ...sessionState(session) };;
+  }
+
+  private checkSessionId(id: string): void {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw acp.RequestError.invalidParams();
   }
 
   private async startSession(sessionId: string, cwd: string, clientServers: acp.McpServer[], resume: boolean, forkFrom?: string, additionalDirectories?: string[]): Promise<Session> {
@@ -254,17 +266,25 @@ export class CcAcpAgent {
     let events: Promise<void> = Promise.resolve();
     const earlyPermissions: ModEvent[] = [];
     const pendingCommands = new Map<string, SlashCommand[]>();
-    await this.mcpProxy.start();
-    const mcpServers = this.mcpProxy.register(sessionId, clientServers.map((s) => s.name));
-    this.mcpProxy.setClient(sessionId, clientServers);
+    if (this.starting.has(sessionId)) throw new Error("Session launch already in progress");
+    this.starting.add(sessionId);
+    const mcpProxy = new McpProxy();
     const host = await this.launch({
       sessionId,
       cwd,
       additionalDirectories,
       env,
-      mcpServers,
+      hasMcp: clientServers.length > 0,
+      prepareMcp: async (reclaimPort) => {
+        if (!clientServers.length) return { port: 0, servers: {} };
+        const port = await mcpProxy.start(reclaimPort);
+        const servers = mcpProxy.register(sessionId, clientServers.map((s) => s.name));
+        mcpProxy.setClient(sessionId, clientServers);
+        return { port, servers };
+      },
       resume,
       forkFrom,
+      backend: this.backend,
       disallowedTools: this.formElicitation ? [] : ["AskUserQuestion"],
       onEvent: (event, mode) => {
         if (event.type === "ask_question") return void this.askQuestion(sessionId, event);
@@ -273,11 +293,14 @@ export class CcAcpAgent {
         events = events.then(() => this.onEvent(sessionId, event, mode)).catch(() => {});
       },
       onDisplaced: () => void this.displaced(sessionId),
-    }).catch((err) => {
-      this.mcpProxy.unregister(sessionId);
+    }).catch(async (err) => {
+      await mcpProxy.close();
       throw err;
+    }).finally(() => {
+      this.starting.delete(sessionId);
     });
     const session: Session = {
+      mcpProxy,
       host,
       queue: [],
       taskPlan: new TaskPlan(),
@@ -328,7 +351,7 @@ export class CcAcpAgent {
     if (id === session.currentModel) return;
     const changed = new Promise<void>((resolve) => session.modelWaiters.set(id, resolve));
     try {
-      await switchModel(session.host, id, changed);
+      await switchModel(session.host, id, changed, async () => { await session.host.terminal?.enter(); });
     } finally {
       session.modelWaiters.delete(id);
     }
@@ -374,11 +397,11 @@ export class CcAcpAgent {
     await switchMode({
       target: params.modeId,
       current: () => host.mode.current,
-      pressShiftTab: () => pressShiftTab(host.sessionId),
+      pressShiftTab: async () => { await host.terminal?.shiftTab(); },
       waitForChange: async () => {
         await sleep(KEY_SETTLE_MS);
         const report = host.mode.waitForReport(MODE_REPORT_TIMEOUT_MS);
-        await typeCommand(host.sessionId, `/${MODE_PROBE_COMMAND}`);
+        await host.terminal?.typeCommand(`/${MODE_PROBE_COMMAND}`);
         const mode = await report;
         await sleep(PROBE_DRAIN_MS);
         return mode;
@@ -419,10 +442,11 @@ export class CcAcpAgent {
     await Promise.all([...this.sessions.values()].map(async (s) => {
       this.clearHold(s);
       await s.host.channel.close();
+      await s.host.terminal?.release();
+      await s.mcpProxy.close();
       await s.attachments.cleanup();
     }));
     this.sessions.clear();
-    await this.mcpProxy.close();
   }
 
   private startNext(session: Session): void {
@@ -537,13 +561,14 @@ export class CcAcpAgent {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
-    this.mcpProxy.unregister(sessionId);
+    await session.mcpProxy.close();
     const error = new Error("Session taken over by another Adapter");
     const prompts = [...(session.current ? [session.current] : []), ...session.queue.splice(0)];
     session.current = undefined;
     this.clearHold(session);
     for (const prompt of prompts) prompt.reject(error);
     await session.host.channel.close().catch(() => {});
+    await session.host.terminal?.release();
     await session.attachments.cleanup();
   }
 
