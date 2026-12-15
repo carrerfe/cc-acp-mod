@@ -203,7 +203,9 @@ test("an uncorrelated prompt fails within the start deadline and fences its queu
     const queued = expect(h.agent.prompt(promptOf(sessionId, "queued"))).rejects.toThrow(/Restart/);
     h.emit({ type: "turn_started", turnId: "expanded", source: "native" });
     h.emit({ type: "turn_completed", turnId: "expanded", reason: "answer" });
-    await vi.advanceTimersByTimeAsync(PROMPT_START_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(PROMPT_START_TIMEOUT_MS - 1);
+    expect(h.sent).toEqual([{ type: "prompt", text: "/implement 28" }]);
+    await vi.advanceTimersByTimeAsync(1);
     await Promise.all([first, queued]);
     h.emit({ type: "turn_started", turnId: "late", source: "prompt" });
     h.emit({ type: "turn_completed", turnId: "late", reason: "answer" });
@@ -320,11 +322,15 @@ function steeringHarness(steering: boolean) {
 
 test("steering supported: advertised in _meta and delivered into the running turn", async () => {
   const h = steeringHarness(true);
-  const res = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  expect(res._meta).toEqual({ steering: { supported: true } });
-  void h.agent.prompt(promptOf(res.sessionId, "a"));
-  await h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "go left" }] });
-  expect(h.sent).toEqual([{ type: "prompt", text: "a" }, { type: "steer", text: "go left" }]);
+  try {
+    const res = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    expect(res._meta).toEqual({ steering: { supported: true } });
+    void h.agent.prompt(promptOf(res.sessionId, "a"));
+    await h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "go left" }] });
+    expect(h.sent).toEqual([{ type: "prompt", text: "a" }, { type: "steer", text: "go left" }]);
+  } finally {
+    await h.agent.close();
+  }
 });
 
 test("steering unsupported: advertised false and method not found", async () => {
@@ -883,7 +889,8 @@ describe("background subagent hold", () => {
   test("subagent tool calls and chunks carry parentToolUseId and skip the plan", async () => {
     const h = harness();
     const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-    void h.agent.prompt(promptOf(sessionId, "go"));
+    const prompt = h.agent.prompt(promptOf(sessionId, "go"));
+    h.emit({ type: "turn_started", turnId: "parent", source: "prompt" });
     h.emit({ type: "tool_started", toolUseId: "b1", tool: "Bash", input: { command: "ls" }, parentToolUseId: "agent1" });
     h.emit({ type: "chunk", kind: "text", text: "hi", parentToolUseId: "agent1" });
     h.emit({ type: "tool_finished", toolUseId: "b1", isError: false, parentToolUseId: "agent1" });
@@ -891,6 +898,8 @@ describe("background subagent hold", () => {
     expect(h.updates).toContainEqual(expect.objectContaining({ sessionUpdate: "tool_call", toolCallId: "b1", _meta: { claudeCode: { toolName: "Bash", parentToolUseId: "agent1" } } }));
     expect(h.updates).toContainEqual({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" }, _meta: { claudeCode: { parentToolUseId: "agent1" } } });
     expect(h.updates).toContainEqual(expect.objectContaining({ sessionUpdate: "tool_call_update", toolCallId: "b1", status: "completed", _meta: { claudeCode: { parentToolUseId: "agent1" } } }));
+    h.emit({ type: "turn_completed", turnId: "parent", reason: "answer" });
+    await prompt;
   });
 });
 
@@ -1066,7 +1075,12 @@ function backgroundHarness(withKeys = true) {
     } as any;
   };
   const agent = new CcAcpAgent({ sessionUpdate: async () => {} }, "0", launch);
-  return { agent, keys, emit: (e: ModEvent) => emit(e), setOnCtrlB: (f: () => void) => (onCtrlB = f) };
+  const startPrompt = (sessionId: string, text: string) => {
+    const prompt = agent.prompt(promptOf(sessionId, text));
+    emit({ type: "turn_started", turnId: "t1", source: "prompt" });
+    return prompt;
+  };
+  return { agent, keys, startPrompt, emit: (e: ModEvent) => emit(e), setOnCtrlB: (f: () => void) => (onCtrlB = f) };
 }
 
 test("105: initialize advertises the background capability", async () => {
@@ -1078,9 +1092,8 @@ test("105: initialize advertises the background capability", async () => {
 test("105: _cc-acp/background presses Ctrl+B and confirms when the tool call returns", async () => {
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  void h.agent.prompt(promptOf(sessionId, "run it"));
+  void h.startPrompt(sessionId, "run it");
   await tick();
-  h.emit({ type: "turn_started", turnId: "t1" });
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 600" } });
   await tick();
   h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false,
@@ -1110,9 +1123,8 @@ test("105: background confirmation needs the CLI's backgrounded shape, not the w
 test("105: a target that completes with output mentioning the background is not reported as moved", async () => {
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  void h.agent.prompt(promptOf(sessionId, "run it"));
+  void h.startPrompt(sessionId, "run it");
   await tick();
-  h.emit({ type: "turn_started", turnId: "t1" });
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 5; echo done" } });
   await tick();
   h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false,
@@ -1124,9 +1136,8 @@ test("105: a target that completes with output mentioning the background is not 
 test("105: one key press reports the other running calls it moved, separately from the target", async () => {
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  void h.agent.prompt(promptOf(sessionId, "run both"));
+  void h.startPrompt(sessionId, "run both");
   await tick();
-  h.emit({ type: "turn_started", turnId: "t1" });
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 600" } });
   h.emit({ type: "tool_started", toolUseId: "tu2", tool: "Bash", input: { command: "sleep 900" } });
   await tick();
@@ -1143,9 +1154,8 @@ test("105: one key press reports the other running calls it moved, separately fr
 test("105: an errored target is never confirmed as moved", async () => {
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  void h.agent.prompt(promptOf(sessionId, "run it"));
+  void h.startPrompt(sessionId, "run it");
   await tick();
-  h.emit({ type: "turn_started", turnId: "t1" });
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 600" } });
   await tick();
   h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: true,
@@ -1157,7 +1167,7 @@ test("105: _cc-acp/background refuses without a running turn, an unknown call or
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
   await expect(h.agent.backgroundTool({ sessionId })).rejects.toMatchObject({ code: -32602, message: "No running turn" });
-  void h.agent.prompt(promptOf(sessionId, "run it"));
+  void h.startPrompt(sessionId, "run it");
   await tick();
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
   await tick();
@@ -1167,7 +1177,7 @@ test("105: _cc-acp/background refuses without a running turn, an unknown call or
 
   const n = backgroundHarness(false);
   const s2 = (await n.agent.newSession({ cwd: "/", mcpServers: [] })).sessionId;
-  void n.agent.prompt(promptOf(s2, "x"));
+  void n.startPrompt(s2, "x");
   await tick();
   n.emit({ type: "tool_started", toolUseId: "tu2", tool: "Bash", input: {} });
   await tick();
@@ -1179,7 +1189,7 @@ test("105: _cc-acp/background fails when the CLI keeps the call in the foregroun
   try {
     const h = backgroundHarness();
     const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-    void h.agent.prompt(promptOf(sessionId, "run it"));
+    void h.startPrompt(sessionId, "run it");
     await vi.advanceTimersByTimeAsync(0);
     h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Read", input: {} });
     await vi.advanceTimersByTimeAsync(0);
@@ -1197,7 +1207,7 @@ test("105: _cc-acp/background re-presses until Claude Code has armed the key", a
   // reacts to the third press only
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  void h.agent.prompt(promptOf(sessionId, "run it"));
+  void h.startPrompt(sessionId, "run it");
   await tick();
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
   await tick();
@@ -1212,7 +1222,7 @@ test("105: _cc-acp/background re-presses until Claude Code has armed the key", a
 test("105: a call that finishes on its own before the key is armed gets no key press", async () => {
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  void h.agent.prompt(promptOf(sessionId, "run it"));
+  void h.startPrompt(sessionId, "run it");
   await tick();
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
   await tick();
@@ -1225,7 +1235,7 @@ test("105: a call that finishes on its own before the key is armed gets no key p
 test("105: a call that returns normally after a press is not reported as moved, and pressing stops", async () => {
   const h = backgroundHarness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
-  void h.agent.prompt(promptOf(sessionId, "run it"));
+  void h.startPrompt(sessionId, "run it");
   await tick();
   h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
   await tick();

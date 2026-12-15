@@ -298,11 +298,11 @@ function submitPrompt($: any, text: string) {
     if (pendingCommand === finish) pendingCommand = undefined
     if (pendingPrompt === submission) pendingPrompt = undefined
     if (turnsStarted !== before) return
+    // An expanded slash prompt and an unrelated native turn are indistinguishable.
+    if (submission.ambiguous && reason !== 'aborted') return
     if (reply) emit($, { type: 'chunk', kind: 'text', text: reply })
     emit($, { type: 'turn_completed', reason })
   }
-    // An expanded slash prompt and an unrelated native turn are indistinguishable.
-    if (submission.ambiguous && reason !== 'aborted') return
   pendingCommand = finish
   $.clock.after(PANEL_WAIT_MS, async () => {
     if (settled || submission.ambiguous || turnsStarted !== before || compactions !== compactionsBefore) return
@@ -614,11 +614,11 @@ export const register: Register = (on) => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       turnActive = false
+      const turnId = e.turnId == null ? activeNativeTurnId : String(e.turnId)
+      if (turnId === activeNativeTurnId) activeNativeTurnId = undefined
       await reportUsage($, e)
       await reportTitle($)
       const reason = e.reason === 'answer' && hitMaxTokens ? 'max_tokens' : e.reason
-      const turnId = e.turnId == null ? activeNativeTurnId : String(e.turnId)
-      if (turnId === activeNativeTurnId) activeNativeTurnId = undefined
       const backgroundAgents = reason === 'answer' ? await countLiveAgents($) : 0
       lastBackgroundCount = backgroundAgents
       emit($, { type: 'turn_completed', reason, ...(turnId !== undefined ? { turnId } : {}),

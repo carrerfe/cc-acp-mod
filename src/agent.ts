@@ -562,11 +562,11 @@ export class CcAcpAgent {
     requirePromptable();
     const converted = promptText(params.prompt, session.attachments);
     const text = typeof converted === "string" && !session.intake ? converted : await this.afterIntake(session, converted);
+    requirePromptable();
     return await new Promise<PromptOutcome>((resolve, reject) => {
       const entry: QueuedPrompt = { text, resolve, reject, cancelRequested: false };
       session.queue.push(entry);
       signal?.addEventListener("abort", () => this.cancelPrompt(session, entry), { once: true });
-    requirePromptable();
       this.startNext(session);
     });
   }
@@ -604,10 +604,6 @@ export class CcAcpAgent {
     if (!next) return;
     session.current = next;
     session.promptTurnId = undefined;
-    session.host.channel.send({ type: "prompt", text: next.text });
-    const terminal = session.host.terminal;
-    if (terminal?.startupStatus) {
-      session.hostWatch = setInterval(() => {
     session.promptStartWatch = setTimeout(() => {
       if (session.current !== next || session.promptTurnId !== undefined || session.hold) return;
       // The Mod may still consume this submission. Fence the queue instead of
@@ -616,6 +612,10 @@ export class CcAcpAgent {
         "Claude Code did not report a matching turn for this prompt. It may have run. Restart this chat before retrying.",
         false, false);
     }, PROMPT_START_TIMEOUT_MS).unref();
+    session.host.channel.send({ type: "prompt", text: next.text });
+    const terminal = session.host.terminal;
+    if (terminal?.startupStatus) {
+      session.hostWatch = setInterval(() => {
         if (session.checkingHost || session.current !== next || session.stopping) return;
         session.checkingHost = true;
         void terminal.startupStatus!().then((status) => {
@@ -926,12 +926,12 @@ export class CcAcpAgent {
       } else {
         if (event.source === "prompt") session.nativeTurnId = undefined;
         session.promptTurnId = event.turnId;
+        clearTimeout(session.promptStartWatch);
+        session.promptStartWatch = undefined;
       }
       if (session.hold) {
         session.hold.turnRunning = true;
         clearTimeout(session.hold.grace);
-        clearTimeout(session.promptStartWatch);
-        session.promptStartWatch = undefined;
       }
     } else if (event.type === "background_agents" && session?.hold) {
       session.hold.count = event.count;
