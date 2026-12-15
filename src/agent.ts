@@ -350,7 +350,7 @@ export class CcAcpAgent {
     // Any id Claude Code accepts: listed ids switch as before; others go to
     // `/model <id>` and must be confirmed by the CLI (see applyModel).
     const listed = session.models.some((m) => m.id === id);
-    if (!listed && !isModelId(id)) throw new Error(`Unknown model ${id}`);
+    if (!listed && !isModelId(id)) throw new acp.RequestError(-32602, `Unknown model ${id}`);
     await this.applyModel(session, id, !listed);
     return { configOptions: configOptions(session) };
   }
@@ -381,7 +381,9 @@ export class CcAcpAgent {
       session.modelResults.set(id, ({ model, text }) => {
         if (!strict || model === id || model?.startsWith(`${id}[`)) return resolve();
         const now = model ? ` (still ${model})` : "";
-        reject(new Error(`Claude Code did not switch to model ${id}${now}${text ? `: ${text}` : ""}`));
+        // a RequestError keeps the text in `message` (a plain Error would
+        // reach the client as a bare "Internal error")
+        reject(new acp.RequestError(-32602, `Claude Code did not switch to model ${id}${now}${text ? `: ${text}` : ""}`));
       });
     });
     try {

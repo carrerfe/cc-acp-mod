@@ -873,6 +873,9 @@ test("132: an id Claude Code refuses fails fast with /model's output, model unch
     await vi.advanceTimersByTimeAsync(1_500);
     expect(await settled).toBe(
       "Claude Code did not switch to model claude-bogus-9 (still claude-haiku-5-5): Model 'claude-bogus-9' not found");
+    // the text must survive the JSON-RPC error mapping (not "Internal error")
+    await expect(p).rejects.toMatchObject({ code: -32602,
+      message: expect.stringContaining("did not switch to model claude-bogus-9") });
   } finally {
     vi.useRealTimers();
   }
