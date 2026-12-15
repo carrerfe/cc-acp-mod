@@ -60,7 +60,9 @@ interface Session {
   queue: QueuedPrompt[];
   intake?: Promise<void>;
   taskPlan: TaskPlan;
-  tools: Map<string, { tool: string; input: Record<string, unknown> }>;
+  tools: Map<string, { tool: string; input: Record<string, unknown>; startedAt?: number }>;
+  /** 105: calls a `_cc-acp/background` request waits on, and their results */
+  backgroundWaits?: Map<string, string | undefined>;
   current?: QueuedPrompt;
   hostWatch?: NodeJS.Timeout;
   cancelWatch?: NodeJS.Timeout;
@@ -153,8 +155,15 @@ function modelOption(session: Pick<Session, "models" | "currentModel">): acp.Ses
 /** Advertised in agentCapabilities._meta: `_cc-acp/background` is available. */
 export const BACKGROUND_CAPABILITY = "cc-acp/backgroundTasks";
 export const BACKGROUND_METHOD = "_cc-acp/background";
-const BACKGROUND_CONFIRM_MS = 10_000;
+const BACKGROUND_CONFIRM_MS = 15_000;
 const BACKGROUND_POLL_MS = 100;
+// Claude Code arms task:background only once a command has run ~3 s (its
+// "(ctrl+b to run in background)" hint, lab 2.1.333): the first press waits
+// for that, and a press is never sent once the call has returned (it would
+// reach the composer). Bounded re-presses cover a slow repaint.
+const BACKGROUND_ARMED_MS = 3_200;
+const BACKGROUND_REPRESS_MS = 1_500;
+const BACKGROUND_MAX_PRESSES = 3;
 
 const MODE_REPORT_TIMEOUT_MS = 5_000;
 const KEY_SETTLE_MS = 150;
@@ -381,12 +390,37 @@ export class CcAcpAgent {
     }
     const terminal = session.host.terminal;
     if (!terminal?.ctrlB) throw new acp.RequestError(-32603, "This Claude Code terminal cannot receive keys");
-    await terminal.ctrlB();
-    const deadline = Date.now() + BACKGROUND_CONFIRM_MS;
-    while (Date.now() < deadline && targets.every((id) => session.tools.has(id))) await sleep(BACKGROUND_POLL_MS);
-    const moved = targets.filter((id) => !session.tools.has(id));
-    if (moved.length === 0) throw new acp.RequestError(-32603, "Claude Code did not move the command to the background");
-    return { backgrounded: moved };
+    const waits = (session.backgroundWaits ??= new Map());
+    for (const id of targets) waits.set(id, undefined);
+    const stillRunning = () => targets.every((id) => session.tools.has(id));
+    try {
+      const deadline = Date.now() + BACKGROUND_CONFIRM_MS;
+      let presses = 0;
+      let nextPress = 0;
+      while (Date.now() < deadline && stillRunning()) {
+        const startedAt = Math.max(...targets.map((id) => session.tools.get(id)?.startedAt ?? 0));
+        if (presses < BACKGROUND_MAX_PRESSES && Date.now() >= Math.max(nextPress, startedAt + BACKGROUND_ARMED_MS)) {
+          if (!stillRunning()) break; // re-checked right before writing
+          await terminal.ctrlB();
+          presses++;
+          nextPress = Date.now() + BACKGROUND_REPRESS_MS;
+        }
+        await sleep(BACKGROUND_POLL_MS);
+      }
+      const left = targets.filter((id) => !session.tools.has(id));
+      if (left.length === 0) throw new acp.RequestError(-32603, "Claude Code did not move the command to the background");
+      // a call that returned on its own is not "moved": only the CLI's
+      // background result text counts
+      const moved = left.filter((id) => /background/i.test(waits.get(id) ?? ""));
+      if (moved.length === 0) {
+        throw new acp.RequestError(-32602, presses === 0
+          ? "The command finished before it could be moved to the background"
+          : "The command finished before Claude Code moved it to the background");
+      }
+      return { backgrounded: moved };
+    } finally {
+      for (const id of targets) waits.delete(id);
+    }
   }
 
   async setSessionModel(params: { sessionId: string; modelId: string }): Promise<Record<string, never>> {
@@ -778,7 +812,7 @@ export class CcAcpAgent {
     } else if (event.type === "permission_request" && session) {
       void this.bridgePermission(sessionId, session, event);
     } else if (event.type === "tool_started") {
-      session?.tools.set(event.toolUseId, { tool: event.tool, input: event.input });
+      session?.tools.set(event.toolUseId, { tool: event.tool, input: event.input, startedAt: Date.now() });
       const info = toolInfo(event.tool, event.input);
       const bashTerminal = event.tool === "Bash" && this.terminalOutput;
       const content = bashTerminal ? [{ type: "terminal" as const, terminalId: event.toolUseId }] : diffContent(event.tool, event.input);
@@ -823,6 +857,10 @@ export class CcAcpAgent {
             : {}),
         },
       });
+      if (session?.backgroundWaits?.has(event.toolUseId)) {
+        session.backgroundWaits.set(event.toolUseId,
+          typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? ""));
+      }
       session?.tools.delete(event.toolUseId);
       const entries = started && !event.isError && !event.parentToolUseId ? session?.taskPlan.apply(started.tool, started.input, event.result) : undefined;
       if (entries) await this.client.sessionUpdate({ sessionId, update: { sessionUpdate: "plan", entries } });

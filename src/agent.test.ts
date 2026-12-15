@@ -940,9 +940,11 @@ test("105: _cc-acp/background presses Ctrl+B and confirms when the tool call ret
   await tick();
   h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false,
     result: "Command running in background with ID: b1" }), 50));
+  const t0 = Date.now();
   await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" })).resolves.toEqual({ backgrounded: ["tu1"] });
   expect(h.keys).toEqual(["C-b"]);
-});
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(3_000); // not before the CLI armed the key
+}, 10_000);
 
 test("105: _cc-acp/background refuses without a running turn, an unknown call or key support", async () => {
   const h = backgroundHarness();
@@ -975,9 +977,62 @@ test("105: _cc-acp/background fails when the CLI keeps the call in the foregroun
     h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Read", input: {} });
     await vi.advanceTimersByTimeAsync(0);
     const r = h.agent.backgroundTool({ sessionId }).then(() => "ok", (e: Error) => e.message);
-    await vi.advanceTimersByTimeAsync(11_000);
+    await vi.advanceTimersByTimeAsync(16_000);
     expect(await r).toBe("Claude Code did not move the command to the background");
   } finally {
     vi.useRealTimers();
   }
+});
+
+
+test("105: _cc-acp/background re-presses until Claude Code has armed the key", async () => {
+  // the CLI ignores the key until the command has run ~3 s; here it
+  // reacts to the third press only
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  void h.agent.prompt(promptOf(sessionId, "run it"));
+  await tick();
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
+  await tick();
+  h.setOnCtrlB(() => {
+    if (h.keys.length === 3) h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false,
+      result: "Command running in background with ID: b2" });
+  });
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" })).resolves.toEqual({ backgrounded: ["tu1"] });
+  expect(h.keys.length).toBe(3);
+}, 15_000);
+
+test("105: a call that finishes on its own before the key is armed gets no key press", async () => {
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  void h.agent.prompt(promptOf(sessionId, "run it"));
+  await tick();
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
+  await tick();
+  setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false, result: "done" }), 500);
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" }))
+    .rejects.toMatchObject({ message: "The command finished before it could be moved to the background" });
+  expect(h.keys).toEqual([]);
+}, 10_000);
+
+test("105: a call that returns normally after a press is not reported as moved, and pressing stops", async () => {
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  void h.agent.prompt(promptOf(sessionId, "run it"));
+  await tick();
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
+  await tick();
+  // the command ends on its own right after the first press landed
+  h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false, result: "SLEPT" }), 20));
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" }))
+    .rejects.toMatchObject({ message: "The command finished before Claude Code moved it to the background" });
+  await new Promise((r) => setTimeout(r, 2_000));
+  expect(h.keys).toEqual(["C-b"]); // no press after the call left
+}, 15_000);
+
+
+test("105: background keys are Ctrl+B, the chord only in Claude Code's KB cohesion mode", async () => {
+  const { backgroundKeys } = await import("./terminal-backend.js");
+  expect(backgroundKeys({})).toEqual({ bytes: Buffer.from([2]), tmux: ["C-b"] });
+  expect(backgroundKeys({ CLAUDE_CODE_KB_COHESION_FIXES: "1" })).toEqual({ bytes: Buffer.from([0x18, 2]), tmux: ["C-x", "C-b"] });
 });

@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises";
 import { request } from "node:http";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { TerminalBackend, TerminalClaim } from "./terminal-backend.js";
+import { backgroundKeys, type TerminalBackend, type TerminalClaim } from "./terminal-backend.js";
 
 const MAX_FRAME = 64 * 1024;
 const MAX_WRITE = 16 * 1024;
@@ -128,7 +128,7 @@ export class ExternalBackend implements TerminalBackend {
       async release() { await invoke("release"); },
       async enter() { throw new Error("External backend cannot confirm an unidentified dialog"); },
       shiftTab: () => write(Buffer.from("\x1b[Z")),
-      ctrlB: () => write(Buffer.from("\x02")),
+      ctrlB: () => write(backgroundKeys().bytes),
       async typeCommand(text) {
         await write(Buffer.from(text));
         await sleep(200);

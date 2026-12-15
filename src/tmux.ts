@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { run } from "./process.js";
-import type { TerminalBackend } from "./terminal-backend.js";
+import { backgroundKeys, type TerminalBackend } from "./terminal-backend.js";
 
 export const TMUX_SOCKET = "cc-acp";
 
@@ -44,8 +44,8 @@ export async function pressShiftTab(sessionId: string): Promise<void> {
 }
 
 export async function pressCtrlB(sessionId: string): Promise<void> {
-  // send-keys delivers C-b to the pane; it is not read as the tmux prefix
-  await tmux("send-keys", "-t", sessionName(sessionId), "C-b");
+  // send-keys bypasses the tmux prefix
+  await tmux("send-keys", "-t", sessionName(sessionId), ...backgroundKeys().tmux);
 }
 
 export async function typeCommand(sessionId: string, text: string): Promise<void> {
