@@ -193,7 +193,6 @@ test("a prompt reply does not claim native work has ended if a newer native turn
   expect(await prompt).toEqual({ stopReason: "end_turn" });
 });
 
-test("cancelling a queued prompt removes it without touching the running turn", async () => {
 test("an uncorrelated prompt fails within the start deadline and fences its queue", async () => {
   vi.useFakeTimers();
   const h = harness();
@@ -232,6 +231,7 @@ test("the acceptance deadline does not cap a correlated running turn", async () 
   }
 });
 
+test("cancelling a queued prompt removes it without touching the running turn", async () => {
   const h = harness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
   const first = h.agent.prompt(promptOf(sessionId, "one"));
