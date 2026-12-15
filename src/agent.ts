@@ -51,7 +51,11 @@ interface Hold {
   grace?: NodeJS.Timeout;
 }
 
-type PromptOutcome = { stopReason: acp.StopReason; usage?: acp.Usage; _meta?: { cliHostNeedsRestart: boolean } };
+type PromptOutcome = {
+  stopReason: acp.StopReason;
+  usage?: acp.Usage;
+  _meta?: { cliHostNeedsRestart?: boolean; "_cc-acp/nativeTurnActive"?: false };
+};
 
 interface Session {
   mcpProxy: McpProxy;
@@ -876,6 +880,7 @@ export class CcAcpAgent {
             _meta: { "_cc-acp/turn": { state: "started", turnId: event.turnId, reason: event.reason } } },
         });
       } else {
+        if (event.source === "prompt") session.nativeTurnId = undefined;
         session.promptTurnId = event.turnId;
       }
       if (session.hold) {
@@ -907,6 +912,8 @@ export class CcAcpAgent {
         return;
       }
       if (!session.current) return;
+      const nativeTurnSettled = event.turnId !== undefined &&
+        event.turnId === session.promptTurnId && session.nativeTurnId === undefined;
       session.promptTurnId = undefined;
       const done = session.current;
       for (const pending of [...session.pendingPermissions.values()]) pending.reject();
@@ -928,7 +935,10 @@ export class CcAcpAgent {
       this.clearHold(session);
       this.clearTurnWatch(session);
       session.current = undefined;
-      if (stopReason) done.resolve({ stopReason, ...(usage ? { usage } : {}) });
+      if (stopReason) done.resolve({
+        stopReason, ...(usage ? { usage } : {}),
+        ...(nativeTurnSettled ? { _meta: { "_cc-acp/nativeTurnActive": false } } : {}),
+      });
       else done.reject(new Error(`Turn ended with ${event.reason}`));
       this.startNext(session);
     }

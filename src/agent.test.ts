@@ -177,6 +177,19 @@ test("a native completion cannot settle an ACP prompt queued behind it", async (
   ]);
   h.emit({ type: "turn_started", turnId: "queued", source: "prompt" });
   h.emit({ type: "turn_completed", turnId: "queued", reason: "answer" });
+  expect(await prompt).toEqual({
+    stopReason: "end_turn", _meta: { "_cc-acp/nativeTurnActive": false },
+  });
+});
+
+test("a prompt reply does not claim native work has ended if a newer native turn is tracked", async () => {
+  const h = harness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  const prompt = h.agent.prompt(promptOf(sessionId, "first"));
+  await tick();
+  h.emit({ type: "turn_started", turnId: "prompt", source: "prompt" });
+  h.emit({ type: "turn_started", turnId: "native", source: "native" });
+  h.emit({ type: "turn_completed", turnId: "prompt", reason: "answer" });
   expect(await prompt).toEqual({ stopReason: "end_turn" });
 });
 
