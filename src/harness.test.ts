@@ -40,6 +40,30 @@ test("cancel notification reaches the Mod and the prompt resolves cancelled", as
   expect(await prompt).toEqual({ stopReason: "cancelled" });
 });
 
+test("native turn boundaries cross the ACP wire as schema-valid metadata", async () => {
+  h = await startHarness();
+  const { sessionId, mod } = await h.newSession();
+  await mod.emit(
+    { type: "turn_started", turnId: "native", source: "native", reason: "background-task" },
+    { type: "chunk", kind: "text", text: "Background result" },
+    { type: "turn_completed", turnId: "native", reason: "answer" },
+  );
+  // A subsequent prompt reply provides a stream barrier.
+  const barrier = h.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "next" }] });
+  await mod.nextCommand((c) => c.type === "prompt");
+  await mod.emit({ type: "turn_completed", reason: "answer" });
+  await barrier;
+  expect(h.updates(sessionId)).toEqual([
+    { sessionUpdate: "session_info_update", _meta: { "_cc-acp/turn": {
+      state: "started", turnId: "native", reason: "background-task",
+    } } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Background result" } },
+    { sessionUpdate: "session_info_update", _meta: { "_cc-acp/turn": {
+      state: "ended", turnId: "native", stopReason: "end_turn",
+    } } },
+  ]);
+});
+
 test("the schema validator rejects malformed Adapter output", () => {
   const bad = { jsonrpc: "2.0" as const, method: "session/update", params: { sessionId: "s", update: { sessionUpdate: "bogus" } } };
   expect(schemaViolation(bad)).toBeTruthy();

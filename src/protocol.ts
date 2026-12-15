@@ -32,11 +32,11 @@ export type PermissionDecision = "allow_once" | "allow_with_updates" | "reject";
 export type TurnReason = "answer" | "aborted" | "max_tokens" | "refusal" | "error";
 
 export type ModEvent =
-  | { type: "turn_started"; turnId: string }
+  | { type: "turn_started"; turnId: string; source?: "prompt" | "native"; reason?: string }
   | { type: "chunk"; kind: "text" | "thinking"; text: string; parentToolUseId?: string }
   | { type: "tool_started"; toolUseId: string; tool: string; input: Record<string, unknown>; parentToolUseId?: string }
   | { type: "tool_finished"; toolUseId: string; isError: boolean; result?: unknown; parentToolUseId?: string }
-  | { type: "turn_completed"; reason: TurnReason; backgroundAgents?: number }
+  | { type: "turn_completed"; reason: TurnReason; backgroundAgents?: number; turnId?: string }
   | { type: "background_agents"; count: number }
   | { type: "model_changed"; id: string }
   /** Outcome of a `set_model` command: the model after `/model <id>` ran, and the command's output. */

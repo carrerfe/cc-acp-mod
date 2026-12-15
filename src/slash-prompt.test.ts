@@ -98,6 +98,24 @@ describe("slash prompts", () => {
     expect(t.completions()).toEqual([{ type: "turn_completed", reason: "error" }]);
   });
 
+  it("does not bind queued ACP text to a different native turn", async () => {
+    const t = await setup("queued ACP text", async () => ({}));
+    const pass = async (e: unknown) => e;
+    const start = t.handlers.get("turn.start")!;
+    const end = t.handlers.get("turn.complete")!;
+    await start(t.$, { turnId: "bg", text: "<task-notification>done</task-notification>" }, pass);
+    await end(t.$, { turnId: "bg", reason: "answer" }, pass);
+    await start(t.$, { turnId: "own", text: "queued ACP text" }, pass);
+    await end(t.$, { turnId: "own", reason: "answer" }, pass);
+    await t.advance(0);
+    expect(t.events.filter((e) => e.type === "turn_started" || e.type === "turn_completed")).toEqual([
+      { type: "turn_started", turnId: "bg", source: "native", reason: "background-task" },
+      { type: "turn_completed", turnId: "bg", reason: "answer" },
+      { type: "turn_started", turnId: "own", source: "prompt" },
+      { type: "turn_completed", turnId: "own", reason: "answer" },
+    ]);
+  });
+
   it("runs a slash command with its args", async () => {
     const t = await setup("/model opus", async () => ({ text: "ok" }));
     expect(t.runCalls).toEqual([{ command: "model", args: "opus" }]);

@@ -155,6 +155,31 @@ test("a prompt during a running turn is queued and runs afterwards", async () =>
   expect(await second).toEqual({ stopReason: "end_turn" });
 });
 
+test("a native completion cannot settle an ACP prompt queued behind it", async () => {
+  const h = harness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  h.emit({ type: "turn_started", turnId: "background", source: "native", reason: "background-task" });
+  let settled = false;
+  const prompt = h.agent.prompt(promptOf(sessionId, "queued")).then((outcome) => {
+    settled = true;
+    return outcome;
+  });
+  h.emit({ type: "turn_completed", turnId: "background", reason: "answer" });
+  await tick();
+  expect(settled).toBe(false);
+  expect(h.updates).toEqual([
+    { sessionUpdate: "session_info_update", _meta: { "_cc-acp/turn": {
+      state: "started", turnId: "background", reason: "background-task",
+    } } },
+    { sessionUpdate: "session_info_update", _meta: { "_cc-acp/turn": {
+      state: "ended", turnId: "background", stopReason: "end_turn",
+    } } },
+  ]);
+  h.emit({ type: "turn_started", turnId: "queued", source: "prompt" });
+  h.emit({ type: "turn_completed", turnId: "queued", reason: "answer" });
+  expect(await prompt).toEqual({ stopReason: "end_turn" });
+});
+
 test("cancelling a queued prompt removes it without touching the running turn", async () => {
   const h = harness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });

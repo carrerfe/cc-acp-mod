@@ -15,11 +15,11 @@ const BACKGROUND_POLL_MS = 2_000
 const LIVE_AGENT_STATUSES = new Set(['pending', 'running', 'waiting'])
 
 type Event =
-  | { type: 'turn_started'; turnId: string }
+  | { type: 'turn_started'; turnId: string; source: 'prompt' | 'native'; reason?: string }
   | { type: 'chunk'; kind: 'text' | 'thinking'; text: string; parentToolUseId?: string }
   | { type: 'tool_started'; toolUseId: string; tool: string; input: Record<string, unknown>; parentToolUseId?: string }
   | { type: 'tool_finished'; toolUseId: string; isError: boolean; result?: unknown; parentToolUseId?: string }
-  | { type: 'turn_completed'; reason: string; backgroundAgents?: number }
+  | { type: 'turn_completed'; reason: string; backgroundAgents?: number; turnId?: string }
   | { type: 'background_agents'; count: number }
   | { type: 'model_changed'; id: string }
   | { type: 'model_set_result'; id: string; model?: string; text?: string }
@@ -57,6 +57,7 @@ let probeCommand: string | undefined
 let turnsStarted = 0
 let compactions = 0
 let pendingCommand: ((reply: string | undefined, reason?: string) => void) | undefined
+let pendingPrompt: { text: string; slash: boolean } | undefined
 let probeFile: string | undefined
 let idleMs = DEFAULT_IDLE_MS
 let unownedSince: number | undefined
@@ -270,8 +271,18 @@ async function reportCommands($: any): Promise<void> {
 
 function submitPrompt($: any, text: string) {
   const slash = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text)
+  const submission = { text, slash: !!slash }
+  pendingPrompt = submission
   if (!slash) {
-    void $.prompt.submit({ text, asUser: true }).catch(() => emit($, { type: 'turn_completed', reason: 'error' }))
+    void $.prompt.submit({ text, asUser: true }).then((result: { drop?: unknown } | undefined) => {
+      if (result?.drop === undefined || pendingPrompt !== submission) return
+      pendingPrompt = undefined
+      emit($, { type: 'turn_completed', reason: 'error' })
+    }, () => {
+      if (pendingPrompt !== submission) return
+      pendingPrompt = undefined
+      emit($, { type: 'turn_completed', reason: 'error' })
+    })
     return
   }
   const before = turnsStarted
@@ -281,6 +292,7 @@ function submitPrompt($: any, text: string) {
     if (settled) return
     settled = true
     if (pendingCommand === finish) pendingCommand = undefined
+    if (pendingPrompt === submission) pendingPrompt = undefined
     if (turnsStarted !== before) return
     if (reply) emit($, { type: 'chunk', kind: 'text', text: reply })
     emit($, { type: 'turn_completed', reason })
@@ -511,11 +523,18 @@ export const register: Register = (on) => {
   on('turn.start', async ($, e, next) => {
     if ((e as { agentId?: string }).agentId === undefined) {
       turnActive = true
-      turnsStarted++
       hitMaxTokens = false
+      const background = typeof e.text === 'string' && e.text.trimStart().startsWith('<task-notification>')
+      const own = pendingPrompt && !background &&
+        (pendingPrompt.slash || pendingPrompt.text.trim() === e.text?.trim())
+      if (own) {
+        pendingPrompt = undefined
+        turnsStarted++
+      }
+      emit($, { type: 'turn_started', turnId: e.turnId, source: own ? 'prompt' : 'native',
+        ...(!own ? { reason: background ? 'background-task' : 'native-queue' } : {}) })
     }
     void reportModel($)
-    if ((e as { agentId?: string }).agentId === undefined) emit($, { type: 'turn_started', turnId: e.turnId })
     return next(e)
   })
 
@@ -592,7 +611,8 @@ export const register: Register = (on) => {
       const reason = e.reason === 'answer' && hitMaxTokens ? 'max_tokens' : e.reason
       const backgroundAgents = reason === 'answer' ? await countLiveAgents($) : 0
       lastBackgroundCount = backgroundAgents
-      emit($, { type: 'turn_completed', reason, ...(backgroundAgents > 0 ? { backgroundAgents } : {}) })
+      emit($, { type: 'turn_completed', reason, ...(e.turnId ? { turnId: e.turnId } : {}),
+        ...(backgroundAgents > 0 ? { backgroundAgents } : {}) })
       if (backgroundAgents > 0) watchAgents($)
     }
     void reportModel($)

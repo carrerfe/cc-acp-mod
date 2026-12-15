@@ -64,6 +64,8 @@ interface Session {
   /** 105: calls a `_cc-acp/background` request waits on, and their results */
   backgroundWaits?: Map<string, string | undefined>;
   current?: QueuedPrompt;
+  promptTurnId?: string;
+  nativeTurnId?: string;
   hostWatch?: NodeJS.Timeout;
   cancelWatch?: NodeJS.Timeout;
   checkingHost?: boolean;
@@ -563,6 +565,7 @@ export class CcAcpAgent {
     const next = session.queue.shift();
     if (!next) return;
     session.current = next;
+    session.promptTurnId = undefined;
     session.host.channel.send({ type: "prompt", text: next.text });
     const terminal = session.host.terminal;
     if (terminal?.startupStatus) {
@@ -864,9 +867,21 @@ export class CcAcpAgent {
       session?.tools.delete(event.toolUseId);
       const entries = started && !event.isError && !event.parentToolUseId ? session?.taskPlan.apply(started.tool, started.input, event.result) : undefined;
       if (entries) await this.client.sessionUpdate({ sessionId, update: { sessionUpdate: "plan", entries } });
-    } else if (event.type === "turn_started" && session?.hold) {
-      session.hold.turnRunning = true;
-      clearTimeout(session.hold.grace);
+    } else if (event.type === "turn_started" && session) {
+      if (event.source === "native" || !session.current) {
+        session.nativeTurnId = event.turnId;
+        await this.client.sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "session_info_update",
+            _meta: { "_cc-acp/turn": { state: "started", turnId: event.turnId, reason: event.reason } } },
+        });
+      } else {
+        session.promptTurnId = event.turnId;
+      }
+      if (session.hold) {
+        session.hold.turnRunning = true;
+        clearTimeout(session.hold.grace);
+      }
     } else if (event.type === "background_agents" && session?.hold) {
       session.hold.count = event.count;
       if (event.count === 0 && !session.hold.turnRunning) {
@@ -876,7 +891,23 @@ export class CcAcpAgent {
           if (session.hold === held && !held.turnRunning) this.settleHold(session);
         }, HOLD_GRACE_MS);
       }
-    } else if (event.type === "turn_completed" && session?.current) {
+    } else if (event.type === "turn_completed" && session) {
+      if (event.turnId !== undefined && event.turnId === session.nativeTurnId) {
+        session.nativeTurnId = undefined;
+        await this.client.sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "session_info_update",
+            _meta: { "_cc-acp/turn": { state: "ended", turnId: event.turnId, stopReason: STOP_REASONS[event.reason] ?? "error" } } },
+        });
+        if (!session.hold) {
+          session.turnUsage = undefined;
+          return;
+        }
+      } else if (event.turnId !== undefined && event.turnId !== session.promptTurnId) {
+        return;
+      }
+      if (!session.current) return;
+      session.promptTurnId = undefined;
       const done = session.current;
       for (const pending of [...session.pendingPermissions.values()]) pending.reject();
       const stopReason = done.cancelRequested && event.reason !== "error" ? "cancelled" : STOP_REASONS[event.reason];
