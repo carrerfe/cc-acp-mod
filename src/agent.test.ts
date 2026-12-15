@@ -845,6 +845,7 @@ test("132: an unlisted full model id is switched via /model, confirmed, listed a
   const res = await p;
   const opt = res.configOptions.find((o: any) => o.id === "model") as any;
   expect(opt.currentValue).toBe("claude-sonnet-5-5");
+  expect(opt._meta).toEqual({ acceptsUnlistedValues: true });
   expect(modelValues(res.configOptions)).toEqual(
     expect.arrayContaining(["default", "opus", "claude-opus-5-5", "claude-sonnet-5-5"]));
   // a later session in the same process offers the confirmed full ids

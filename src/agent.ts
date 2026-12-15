@@ -143,6 +143,10 @@ function modelOption(session: Pick<Session, "models" | "currentModel">): acp.Ses
     type: "select",
     currentValue: session.currentModel,
     options: session.models.map((m) => ({ value: m.id, name: m.name, description: m.description })),
+    // The list is not exhaustive: any id Claude Code accepts can be set
+    // (confirmed by the CLI). Clients that validate against `options` should
+    // let unlisted values through and show the agent's error instead.
+    _meta: { acceptsUnlistedValues: true },
   };
 }
 
