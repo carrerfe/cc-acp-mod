@@ -408,6 +408,11 @@ async function reapCheck($: any): Promise<void> {
 }
 
 export const register: Register = (on) => {
+  on('state.set', { plugin: 'engine', key: 'mode' }, async ($, e, next) => {
+    reportMode($, { permission_mode: e.value })
+    return next(e)
+  })
+
   on('session.start', async ($, e, next) => {
     if (!started) {
       started = true
@@ -440,8 +445,15 @@ export const register: Register = (on) => {
     if (probeCommand === undefined || probeFile === undefined || e.command !== probeCommand) return next(e)
     probing = true
     try {
-      probeCount += 1
-      await $.tool.call({ tool: 'Read', file_path: probeFile, limit: probeCount })
+      // Reading the engine value needs no tool permission. Older engines
+      // may not expose it; keep the existing probe for those versions.
+      const current = await $.state.get({ plugin: 'engine', key: 'mode' }).catch(() => undefined)
+      if (typeof current?.value === 'string') {
+        reportMode($, { permission_mode: current.value })
+      } else {
+        probeCount += 1
+        await $.tool.call({ tool: 'Read', file_path: probeFile, limit: probeCount })
+      }
     } finally {
       probing = false
     }

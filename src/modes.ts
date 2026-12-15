@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type * as acp from "@agentclientprotocol/sdk";
+import { RequestError, type SessionModeState } from "@agentclientprotocol/sdk";
 import { claudeConfigDir } from "./paths.js";
 
 export const MODE_IDS = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"] as const;
@@ -54,7 +54,7 @@ export function resolveModes(
   return { availableModes, initialMode, bypassOffered };
 }
 
-export function toAcpModeState(catalogue: ModeCatalogue, currentModeId: string): acp.SessionModeState {
+export function toAcpModeState(catalogue: ModeCatalogue, currentModeId: string): SessionModeState {
   return {
     currentModeId,
     availableModes: catalogue.availableModes.map((id) => ({ id, ...MODE_INFO[id] })),
@@ -69,14 +69,18 @@ export async function switchMode(opts: {
   maxPresses?: number;
 }): Promise<string> {
   const max = opts.maxPresses ?? MAX_MODE_PRESSES;
+  const initialMode = opts.current();
   for (let presses = 0; opts.current() !== opts.target; presses++) {
     if (presses >= max) {
-      throw new Error(`Could not reach mode "${opts.target}" after ${max} presses; still in "${opts.current()}"`);
+      throw RequestError.internalError(undefined, `Could not reach mode "${opts.target}" after ${max} presses; still in "${opts.current()}"`);
     }
     const before = opts.current();
     await opts.pressShiftTab();
     if ((await opts.waitForChange(before)) === undefined) {
-      throw new Error(`Mod did not report a mode change after Shift+Tab; still in "${opts.current()}"`);
+      throw RequestError.internalError(undefined, "Claude Code did not report its mode after Shift+Tab. Check the CLI terminal before retrying.");
+    }
+    if (opts.current() === initialMode && opts.current() !== before) {
+      throw RequestError.invalidParams(undefined, `Claude Code did not offer "${opts.target}" in its mode cycle; still in "${initialMode}".`);
     }
   }
   return opts.target;

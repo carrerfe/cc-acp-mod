@@ -46,9 +46,16 @@ test("switchMode is a no-op when already in the target", async () => {
   expect(h.presses).toBe(0);
 });
 
-test("switchMode fails after the press bound when the target is not in the cycle", async () => {
+test("switchMode leaves the original mode selected when the target is not in the cycle", async () => {
   const h = harness(["default", "acceptEdits"], "default");
-  await expect(switchMode({ ...h.opts, target: "plan", maxPresses: 4 })).rejects.toThrow(/Could not reach/);
+  await expect(switchMode({ ...h.opts, target: "auto" })).rejects.toThrow(/did not offer "auto"/);
+  expect(h.presses).toBe(2);
+  expect(h.opts.current()).toBe("default");
+});
+
+test("switchMode remains bounded when reports repeat the same mode", async () => {
+  const h = harness(["default"], "default");
+  await expect(switchMode({ ...h.opts, target: "auto", maxPresses: 4 })).rejects.toThrow(/Could not reach/);
   expect(h.presses).toBe(4);
 });
 
