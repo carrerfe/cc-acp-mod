@@ -57,12 +57,13 @@ let probeCommand: string | undefined
 let turnsStarted = 0
 let compactions = 0
 let pendingCommand: ((reply: string | undefined, reason?: string) => void) | undefined
-let pendingPrompt: { text: string; ambiguous: boolean } | undefined
+type PendingPrompt = { text: string; ambiguous: boolean; command?: string; args?: string; expanded?: string }
+let pendingPrompt: PendingPrompt | undefined
 let probeFile: string | undefined
 let idleMs = DEFAULT_IDLE_MS
 let unownedSince: number | undefined
 let turnActive = false
-let activeNativeTurnId: string | undefined
+let activeTurnId: string | undefined
 let hitMaxTokens = false
 let controlSocket = ''
 let hostInstance = ''
@@ -273,9 +274,36 @@ async function reportCommands($: any): Promise<void> {
   } catch {}
 }
 
-function submitPrompt($: any, text: string) {
+async function projectCommandBody($: any, command: string, args: string): Promise<string | undefined> {
+  if (!/^[a-z0-9_-]+(?::[a-z0-9_-]+)*$/i.test(command)) return
+  try {
+    const path = `.claude/commands/${command.replace(/:/g, '/')}.md`
+    const { stdout } = await $.process.run(['head', '-c', '65537', '--', path])
+    if (!stdout || stdout.length >= 65537) return
+    const body = stdout.replace(/\r\n/g, '\n').replace(/^---\n[\s\S]*?\n---[ \t]*\n/, '').trim()
+    // Only expand the simple $ARGUMENTS form. Claude evaluates richer
+    // substitutions itself; matching a partial body would be ambiguous.
+    if (!/\$ARGUMENTS\b/.test(body)) return
+    return body.replace(/\$ARGUMENTS\b/g, () => args).trim()
+  } catch {
+    return undefined
+  }
+}
+
+function matchesPrompt(submission: PendingPrompt, text: string | undefined): boolean {
+  const hook = text?.trim()
+  if (!hook) return false
+  if (hook === submission.text.trim()) return true
+  if (!submission.command) return false
+  if (hook === submission.expanded) return true
+  // Claude's slash invocation envelope can precede the expanded body.
+  const invocation = /^(?:<command-message>[^<]*<\/command-message>\s*)?<command-name>([^<]*)<\/command-name>\s*(?:<command-message>[^<]*<\/command-message>\s*)?<command-args>([\s\S]*?)<\/command-args>(?:\s|$)/.exec(hook)
+  return invocation?.[1] === `/${submission.command}` && invocation[2].trim() === submission.args
+}
+
+async function submitPrompt($: any, text: string) {
   const slash = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text)
-  const submission = { text, ambiguous: false }
+  const submission: PendingPrompt = { text, ambiguous: false }
   pendingPrompt = submission
   if (!slash) {
     void $.prompt.submit({ text, asUser: true }).then((result: { drop?: unknown } | undefined) => {
@@ -289,6 +317,8 @@ function submitPrompt($: any, text: string) {
     })
     return
   }
+  submission.command = slash[1]
+  submission.args = (slash[2] ?? '').trim()
   const before = turnsStarted
   const compactionsBefore = compactions
   let settled = false
@@ -304,8 +334,10 @@ function submitPrompt($: any, text: string) {
     emit($, { type: 'turn_completed', reason })
   }
   pendingCommand = finish
+  submission.expanded = await projectCommandBody($, submission.command, submission.args)
+  if (settled || pendingPrompt !== submission) return
   $.clock.after(PANEL_WAIT_MS, async () => {
-    if (settled || submission.ambiguous || turnsStarted !== before || compactions !== compactionsBefore) return
+    if (settled || submission.expanded !== undefined || submission.ambiguous || turnsStarted !== before || compactions !== compactionsBefore) return
     try {
       await hostCallback($, 'escape')
     } catch {}
@@ -313,10 +345,12 @@ function submitPrompt($: any, text: string) {
   })
   void $.command.run({ command: slash[1], args: slash[2] ?? '' }).then(
     (result: { text?: string } | undefined) => {
+      if (submission.expanded !== undefined) return
       if (result?.text !== undefined) finish(result.text)
       else $.clock.after(COMMAND_TURN_WAIT_MS, () => finish(undefined))
     },
-    (error: unknown) => finish(error instanceof Error ? error.message : String(error)),
+    (error: unknown) => finish(error instanceof Error ? error.message : String(error),
+      submission.expanded === undefined ? 'answer' : 'error'),
   )
 }
 
@@ -325,7 +359,7 @@ function runCommand(
   command: { type: string; text?: string; id?: string; value?: string; requestId?: string; answers?: Record<string, string> | null },
 ) {
   if (command.type === 'prompt' && command.text !== undefined) {
-    submitPrompt($, command.text)
+    void submitPrompt($, command.text)
   } else if (command.type === 'steer' && command.text !== undefined) {
     void $.prompt.steer({ text: command.text }).catch(() => {})
   } else if (command.type === 'question_answer' && command.requestId !== undefined) {
@@ -531,14 +565,14 @@ export const register: Register = (on) => {
       turnActive = true
       hitMaxTokens = false
       const background = typeof e.text === 'string' && e.text.trimStart().startsWith('<task-notification>')
-      const own = pendingPrompt && !background && pendingPrompt.text.trim() === e.text?.trim()
+      const own = pendingPrompt && !background && matchesPrompt(pendingPrompt, e.text)
       if (pendingPrompt && !background && !own) pendingPrompt.ambiguous = true
       if (own) {
         pendingPrompt = undefined
         turnsStarted++
       }
       const turnId = String(e.turnId)
-      activeNativeTurnId = own ? undefined : turnId
+      activeTurnId = turnId
       emit($, { type: 'turn_started', turnId, source: own ? 'prompt' : 'native',
         ...(!own ? { reason: background ? 'background-task' : 'native-queue' } : {}) })
     }
@@ -614,8 +648,8 @@ export const register: Register = (on) => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       turnActive = false
-      const turnId = e.turnId == null ? activeNativeTurnId : String(e.turnId)
-      if (turnId === activeNativeTurnId) activeNativeTurnId = undefined
+      const turnId = e.turnId == null ? activeTurnId : String(e.turnId)
+      if (turnId === activeTurnId) activeTurnId = undefined
       await reportUsage($, e)
       await reportTitle($)
       const reason = e.reason === 'answer' && hitMaxTokens ? 'max_tokens' : e.reason

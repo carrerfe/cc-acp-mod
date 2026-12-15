@@ -4,7 +4,8 @@ type Handler = (...args: any[]) => any;
 
 const MOD_ENTRY: string = "../mod/hooks/register.js";
 
-async function setup(promptText: string, run: (req: { command: string; args: string }) => Promise<any>, submitError?: Error) {
+async function setup(promptText: string, run: (req: { command: string; args: string }) => Promise<any>,
+                     submitError?: Error, projectCommands: Record<string, string> = {}) {
   vi.resetModules();
   const { register } = (await import(MOD_ENTRY)) as { register: (on: Handler) => void };
   const handlers = new Map<string, Handler>();
@@ -53,6 +54,7 @@ async function setup(promptText: string, run: (req: { command: string; args: str
     process: {
       run: async (argv: string[]) => {
         processCalls.push(argv);
+        if (argv[0] === "head") return { stdout: projectCommands[argv[4]] ?? "" };
         const env: Record<string, string> = { CC_ACP_SOCKET_DIR: "/tmp/s", CC_ACP_IDLE_TIMEOUT_MS: "0", CC_ACP_TMUX_INSTANCE: "fixture" };
         if (argv.includes("display-message")) return { stdout: "$0" };
         return { stdout: argv[0] === "printenv" ? (env[argv[1]] ?? "") : "" };
@@ -168,6 +170,49 @@ describe("slash prompts", () => {
     expect(t.events).toContainEqual({ type: "turn_started", turnId: "t1", source: "prompt" });
     expect(t.completions()).toEqual([]);
     expect(t.chunks()).toEqual([]);
+  });
+
+  it("correlates /canary slash with its project command body after $ARGUMENTS expansion", async () => {
+    const t = await setup("/canary slash", async () => ({}), undefined, {
+      ".claude/commands/canary.md": "---\ndescription: cc-acp canary slash command\n---\n" +
+        "Reply with exactly this line and nothing else: CANARY-SLASH-OK $ARGUMENTS\n",
+    });
+    expect(t.runCalls).toEqual([{ command: "canary", args: "slash" }]);
+    const pass = async (e: unknown) => e;
+    const start = t.handlers.get("turn.start")!;
+    const complete = t.handlers.get("turn.complete")!;
+    await start(t.$, { turnId: "background", text: "<task-notification>done</task-notification>" }, pass);
+    await complete(t.$, { turnId: "background", reason: "answer" }, pass);
+    await start(t.$, { turnId: "unrelated", text: "A different native prompt" }, pass);
+    await complete(t.$, { turnId: "unrelated", reason: "answer" }, pass);
+    await t.advance(2100);
+    await start(t.$, { turnId: "canary", text: "Reply with exactly this line and nothing else: CANARY-SLASH-OK slash" }, pass);
+    await complete(t.$, { reason: "answer" }, pass);
+    await t.advance(5000);
+    expect(t.events.filter(e => e.type === "turn_started")).toEqual([
+      { type: "turn_started", turnId: "background", source: "native", reason: "background-task" },
+      { type: "turn_started", turnId: "unrelated", source: "native", reason: "native-queue" },
+      { type: "turn_started", turnId: "canary", source: "prompt" },
+    ]);
+    expect(t.completions()).toEqual(["background", "unrelated", "canary"].map(turnId => ({
+      type: "turn_completed", turnId, reason: "answer",
+    })));
+  });
+
+  it("requires the command name and args in a slash hook invocation envelope", async () => {
+    const t = await setup("/canary slash", async () => ({}));
+    const pass = async (e: unknown) => e;
+    const start = t.handlers.get("turn.start")!;
+    const envelope = (args: string) =>
+      `<command-message>canary</command-message>\n<command-name>/canary</command-name>\n<command-args>${args}</command-args>\n\nExpanded project command`;
+    await start(t.$, { turnId: "other", text: envelope("other") }, pass);
+    await start(t.$, { turnId: "own", text: envelope("slash") }, pass);
+    await t.advance(5000);
+    expect(t.events.filter(e => e.type === "turn_started")).toEqual([
+      { type: "turn_started", turnId: "other", source: "native", reason: "native-queue" },
+      { type: "turn_started", turnId: "own", source: "prompt" },
+    ]);
+    expect(t.completions()).toEqual([]);
   });
 
   it.each([
