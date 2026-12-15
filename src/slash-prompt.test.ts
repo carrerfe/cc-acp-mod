@@ -103,14 +103,14 @@ describe("slash prompts", () => {
     const pass = async (e: unknown) => e;
     const start = t.handlers.get("turn.start")!;
     const end = t.handlers.get("turn.complete")!;
-    await start(t.$, { turnId: "bg", text: "<task-notification>done</task-notification>" }, pass);
-    await end(t.$, { turnId: "bg", reason: "answer" }, pass);
+    await start(t.$, { turnId: 0, text: "<task-notification>done</task-notification>" }, pass);
+    await end(t.$, { turnId: 0, reason: "answer" }, pass);
     await start(t.$, { turnId: "own", text: "queued ACP text" }, pass);
     await end(t.$, { turnId: "own", reason: "answer" }, pass);
     await t.advance(0);
     expect(t.events.filter((e) => e.type === "turn_started" || e.type === "turn_completed")).toEqual([
-      { type: "turn_started", turnId: "bg", source: "native", reason: "background-task" },
-      { type: "turn_completed", turnId: "bg", reason: "answer" },
+      { type: "turn_started", turnId: "0", source: "native", reason: "background-task" },
+      { type: "turn_completed", turnId: "0", reason: "answer" },
       { type: "turn_started", turnId: "own", source: "prompt" },
       { type: "turn_completed", turnId: "own", reason: "answer" },
     ]);

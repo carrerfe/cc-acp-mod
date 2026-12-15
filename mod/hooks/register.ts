@@ -531,7 +531,7 @@ export const register: Register = (on) => {
         pendingPrompt = undefined
         turnsStarted++
       }
-      emit($, { type: 'turn_started', turnId: e.turnId, source: own ? 'prompt' : 'native',
+      emit($, { type: 'turn_started', turnId: String(e.turnId), source: own ? 'prompt' : 'native',
         ...(!own ? { reason: background ? 'background-task' : 'native-queue' } : {}) })
     }
     void reportModel($)
@@ -611,7 +611,7 @@ export const register: Register = (on) => {
       const reason = e.reason === 'answer' && hitMaxTokens ? 'max_tokens' : e.reason
       const backgroundAgents = reason === 'answer' ? await countLiveAgents($) : 0
       lastBackgroundCount = backgroundAgents
-      emit($, { type: 'turn_completed', reason, ...(e.turnId ? { turnId: e.turnId } : {}),
+      emit($, { type: 'turn_completed', reason, ...(e.turnId != null ? { turnId: String(e.turnId) } : {}),
         ...(backgroundAgents > 0 ? { backgroundAgents } : {}) })
       if (backgroundAgents > 0) watchAgents($)
     }
