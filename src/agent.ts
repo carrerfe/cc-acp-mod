@@ -66,7 +66,7 @@ interface Session {
   taskPlan: TaskPlan;
   tools: Map<string, { tool: string; input: Record<string, unknown>; startedAt?: number }>;
   /** 105: calls a `_cc-acp/background` request waits on, and their results */
-  backgroundWaits?: Map<string, string | undefined>;
+  backgroundWaits?: Map<string, { result?: unknown } | undefined>;
   current?: QueuedPrompt;
   promptTurnId?: string;
   nativeTurnId?: string;
@@ -200,6 +200,25 @@ function availableCommands(commands: SlashCommand[]): acp.AvailableCommand[] {
       description: c.description ?? "",
       ...(c.argumentHint ? { input: { hint: c.argumentHint } } : {}),
     }));
+}
+
+/**
+ * Whether a tool result is Claude Code's "moved to the background" result
+ * (review finding 5: shape, not wording). Claude Code 2.1.333:
+ * - Bash after Ctrl+B: `BashOutput` with `backgroundedByUser: true` and a
+ *   `backgroundTaskId`;
+ * - Agent/subagent: `{ status: "async_launched", agentId }`;
+ * - a text result (older hooks): exactly the CLI's own sentence, anchored at
+ *   the start, with a task id — never any text that merely mentions it.
+ */
+export function backgroundedResult(result: unknown): boolean {
+  if (typeof result === "string") {
+    return /^(Command running in background|Command was manually backgrounded by user) with ID: [A-Za-z0-9_-]+(\.|$)/.test(result);
+  }
+  if (typeof result !== "object" || result === null || Array.isArray(result)) return false;
+  const r = result as Record<string, unknown>;
+  if (r.backgroundedByUser === true && typeof r.backgroundTaskId === "string" && r.backgroundTaskId !== "") return true;
+  return r.status === "async_launched" && typeof r.agentId === "string" && r.agentId !== "";
 }
 
 export class CcAcpAgent {
@@ -381,11 +400,14 @@ export class CcAcpAgent {
   /**
    * `_cc-acp/background`: press Ctrl+B in the CLI, which moves every in-flight
    * foreground Bash command and subagent to the background (the CLI has no
-   * per-call variant). `toolCallId` names the call the client expects to
-   * move; it must be running. Confirmed when the targeted calls return (their
-   * result then reads "running in the background").
+   * per-call variant, so this is not isolated to one call). `toolCallId`
+   * names the call the client expects to move; it must be running.
+   * Confirmed only by the CLI's own backgrounded result shape for that call
+   * (`backgroundedResult`), never by output text that merely mentions the
+   * background. `backgrounded` lists the confirmed targets; `alsoBackgrounded`
+   * the other running calls the same key press moved.
    */
-  async backgroundTool(params: { sessionId: string; toolCallId?: string }): Promise<{ backgrounded: string[] }> {
+  async backgroundTool(params: { sessionId: string; toolCallId?: string }): Promise<{ backgrounded: string[]; alsoBackgrounded?: string[] }> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw acp.RequestError.invalidParams(undefined, `Unknown session ${params.sessionId}`);
     if (!session.current) throw new acp.RequestError(-32602, "No running turn");
@@ -399,7 +421,8 @@ export class CcAcpAgent {
     const terminal = session.host.terminal;
     if (!terminal?.ctrlB) throw new acp.RequestError(-32603, "This Claude Code terminal cannot receive keys");
     const waits = (session.backgroundWaits ??= new Map());
-    for (const id of targets) waits.set(id, undefined);
+    // watch every running call: the key moves all eligible ones
+    for (const id of running) waits.set(id, undefined);
     const stillRunning = () => targets.every((id) => session.tools.has(id));
     try {
       const deadline = Date.now() + BACKGROUND_CONFIRM_MS;
@@ -418,16 +441,17 @@ export class CcAcpAgent {
       const left = targets.filter((id) => !session.tools.has(id));
       if (left.length === 0) throw new acp.RequestError(-32603, "Claude Code did not move the command to the background");
       // a call that returned on its own is not "moved": only the CLI's
-      // background result text counts
-      const moved = left.filter((id) => /background/i.test(waits.get(id) ?? ""));
+      // backgrounded result shape counts
+      const moved = left.filter((id) => backgroundedResult(waits.get(id)?.result));
       if (moved.length === 0) {
         throw new acp.RequestError(-32602, presses === 0
           ? "The command finished before it could be moved to the background"
           : "The command finished before Claude Code moved it to the background");
       }
-      return { backgrounded: moved };
+      const also = running.filter((id) => !targets.includes(id) && backgroundedResult(waits.get(id)?.result));
+      return { backgrounded: moved, ...(also.length ? { alsoBackgrounded: also } : {}) };
     } finally {
-      for (const id of targets) waits.delete(id);
+      for (const id of running) waits.delete(id);
     }
   }
 
@@ -886,8 +910,7 @@ export class CcAcpAgent {
         },
       });
       if (session?.backgroundWaits?.has(event.toolUseId)) {
-        session.backgroundWaits.set(event.toolUseId,
-          typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? ""));
+        session.backgroundWaits.set(event.toolUseId, { result: event.isError ? undefined : event.result });
       }
       session?.tools.delete(event.toolUseId);
       const entries = started && !event.isError && !event.parentToolUseId ? session?.taskPlan.apply(started.tool, started.input, event.result) : undefined;

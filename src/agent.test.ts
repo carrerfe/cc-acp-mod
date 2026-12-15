@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { createServer } from "node:http";
 import type * as acp from "@agentclientprotocol/sdk";
-import { CcAcpAgent, PROMPT_START_TIMEOUT_MS, type HostLauncher } from "./agent.js";
+import { CcAcpAgent, PROMPT_START_TIMEOUT_MS, backgroundedResult, type HostLauncher } from "./agent.js";
 import { ModeTracker } from "./host-session.js";
 import { resolveModes } from "./modes.js";
 import { modelSatisfies } from "./models.js";
@@ -1089,6 +1089,68 @@ test("105: _cc-acp/background presses Ctrl+B and confirms when the tool call ret
   await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" })).resolves.toEqual({ backgrounded: ["tu1"] });
   expect(h.keys).toEqual(["C-b"]);
   expect(Date.now() - t0).toBeGreaterThanOrEqual(3_000); // not before the CLI armed the key
+}, 10_000);
+
+test("105: background confirmation needs the CLI's backgrounded shape, not the word (review finding 5)", async () => {
+  // structured Bash result after Ctrl+B, and a subagent's async launch
+  expect(backgroundedResult({ stdout: "", stderr: "", interrupted: false, backgroundTaskId: "b7", backgroundedByUser: true })).toBe(true);
+  expect(backgroundedResult({ status: "async_launched", agentId: "a1", description: "d", prompt: "p" })).toBe(true);
+  expect(backgroundedResult("Command running in background with ID: b1. Output is being written to: /tmp/x")).toBe(true);
+  // ordinary results that only mention the background
+  expect(backgroundedResult({ stdout: "moved the job to the background", stderr: "", interrupted: false })).toBe(false);
+  expect(backgroundedResult("all tasks finished; nothing left in the background")).toBe(false);
+  expect(backgroundedResult("log: Command running in background with ID: b1")).toBe(false);
+  // auto-backgrounded by timeout, not by the key, and malformed shapes
+  expect(backgroundedResult({ stdout: "", backgroundTaskId: "b8", timedOutAfterMs: 120000 })).toBe(false);
+  expect(backgroundedResult({ backgroundedByUser: true })).toBe(false);
+  expect(backgroundedResult({ status: "completed", agentId: "a1" })).toBe(false);
+  expect(backgroundedResult(undefined)).toBe(false);
+});
+
+test("105: a target that completes with output mentioning the background is not reported as moved", async () => {
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  void h.agent.prompt(promptOf(sessionId, "run it"));
+  await tick();
+  h.emit({ type: "turn_started", turnId: "t1" });
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 5; echo done" } });
+  await tick();
+  h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false,
+    result: { stdout: "job finished; nothing in the background", stderr: "", interrupted: false } }), 50));
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" }))
+    .rejects.toMatchObject({ message: "The command finished before Claude Code moved it to the background" });
+}, 10_000);
+
+test("105: one key press reports the other running calls it moved, separately from the target", async () => {
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  void h.agent.prompt(promptOf(sessionId, "run both"));
+  await tick();
+  h.emit({ type: "turn_started", turnId: "t1" });
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 600" } });
+  h.emit({ type: "tool_started", toolUseId: "tu2", tool: "Bash", input: { command: "sleep 900" } });
+  await tick();
+  h.setOnCtrlB(() => setTimeout(() => {
+    h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false,
+      result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "b1", backgroundedByUser: true } });
+    h.emit({ type: "tool_finished", toolUseId: "tu2", isError: false,
+      result: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "b2", backgroundedByUser: true } });
+  }, 50));
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" }))
+    .resolves.toEqual({ backgrounded: ["tu1"], alsoBackgrounded: ["tu2"] });
+}, 10_000);
+
+test("105: an errored target is never confirmed as moved", async () => {
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  void h.agent.prompt(promptOf(sessionId, "run it"));
+  await tick();
+  h.emit({ type: "turn_started", turnId: "t1" });
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 600" } });
+  await tick();
+  h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: true,
+    result: "Command running in background with ID: b9" }), 50));
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" })).rejects.toThrow(/finished before Claude Code moved it/);
 }, 10_000);
 
 test("105: _cc-acp/background refuses without a running turn, an unknown call or key support", async () => {
