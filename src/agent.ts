@@ -4,7 +4,7 @@ import { claudeLoggedIn, terminalAuthMethods } from "./auth.js";
 import { formAnswers, questionForm } from "./ask-user-question.js";
 import { McpProxy, type HostMcpServer } from "./mcp-proxy.js";
 import { launchHostSession, switchModel, MODE_PROBE_COMMAND, type HostSession, type ModeTracker } from "./host-session.js";
-import { MODEL_CONFIG_ID, buildModelList, initialModelId, isModelId, resolveModelId, type ModelInfo } from "./models.js";
+import { MODEL_CONFIG_ID, buildModelList, initialModelId, isModelId, modelSatisfies, resolveModelId, type ModelInfo } from "./models.js";
 import { switchMode, toAcpModeState } from "./modes.js";
 import { SessionAttachments, promptText } from "./prompt-content.js";
 import { TaskPlan, bashOutput, diffContent, planEntries, toolInfo } from "./tool-mapping.js";
@@ -78,9 +78,9 @@ interface Session {
   turnUsage?: acp.Usage;
   models: ModelInfo[];
   currentModel: string;
-  modelWaiters: Map<string, () => void>;
+  modelWaiters: Map<string, (model: string) => void>;
   /** Pending `set_model` outcomes, keyed by the requested id. */
-  modelResults: Map<string, (result: { model?: string; text?: string }) => void>;
+  modelResults: Map<string, (result: { model?: string; text?: string; failed?: boolean }) => void>;
   effort: string;
   fast: string;
   configWaiters: Map<string, () => void>;
@@ -442,20 +442,24 @@ export class CcAcpAgent {
   }
 
   /**
-   * `strict`: the id is not in the offered list, so only Claude Code can say
-   * whether it is valid. The switch then waits for the Mod's
-   * `model_set_result` and succeeds only when the CLI is on that id (a
-   * context suffix such as `[1m]` allowed); otherwise it fails with
-   * `/model`'s own output. A listed id (alias, configured id) succeeds on
-   * any model report, or when `/model` left an equivalent model in place.
+   * The switch succeeds only when the model Claude Code is on afterwards is
+   * the requested one (`modelSatisfies`: same id, a `[1m]`-style suffix, or a
+   * proven alias target), and never when `/model` itself failed. The Mod's
+   * `model_set_result` reports the effective model and `/model`'s output, so
+   * a refused id fails fast with Claude Code's own message.
+   * `strict`: the id is not in the offered list (only Claude Code can say
+   * whether it is valid), so an early `model_changed` does not count — only
+   * the result report does. A listed id may also be confirmed by a
+   * `model_changed` that satisfies it.
    */
   private async applyModel(session: Session, id: string, strict = false): Promise<void> {
     if (id === session.currentModel) return;
     this.requireExternalIdle(session);
+    const ok = (model: string | undefined) => modelSatisfies(id, model, process.env);
     const changed = new Promise<void>((resolve, reject) => {
-      if (!strict) session.modelWaiters.set(id, resolve);
-      session.modelResults.set(id, ({ model, text }) => {
-        if (!strict || model === id || model?.startsWith(`${id}[`)) return resolve();
+      if (!strict && id !== "default") session.modelWaiters.set(id, (model) => { if (ok(model)) resolve(); });
+      session.modelResults.set(id, ({ model, text, failed }) => {
+        if (!failed && ok(model)) return resolve();
         const now = model ? ` (still ${model})` : "";
         // a RequestError keeps the text in `message` (a plain Error would
         // reach the client as a bare "Internal error")
@@ -795,7 +799,7 @@ export class CcAcpAgent {
         },
       });
     } else if (event.type === "model_changed" && session) {
-      for (const resolve of session.modelWaiters.values()) resolve();
+      for (const check of session.modelWaiters.values()) check(event.id);
       if (event.id === session.currentModel) return;
       session.currentModel = event.id;
       if (!session.models.some((m) => m.id === event.id)) session.models.push({ id: event.id, name: event.id });
@@ -805,7 +809,7 @@ export class CcAcpAgent {
         update: { sessionUpdate: "config_option_update", configOptions: configOptions(session) },
       });
     } else if (event.type === "model_set_result" && session) {
-      session.modelResults.get(event.id)?.({ model: event.model, text: event.text });
+      session.modelResults.get(event.id)?.({ model: event.model, text: event.text, failed: event.failed });
     } else if (event.type === "config_changed" && session) {
       session[event.option] = event.value;
       session.configWaiters.get(`${event.option}:${event.value}`)?.();

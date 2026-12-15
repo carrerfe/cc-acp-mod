@@ -22,7 +22,7 @@ type Event =
   | { type: 'turn_completed'; reason: string; backgroundAgents?: number; turnId?: string }
   | { type: 'background_agents'; count: number }
   | { type: 'model_changed'; id: string }
-  | { type: 'model_set_result'; id: string; model?: string; text?: string }
+  | { type: 'model_set_result'; id: string; model?: string; text?: string; failed?: boolean }
   | { type: 'config_changed'; option: 'effort' | 'fast'; value: string }
   | { type: 'usage'; inputTokens: number; outputTokens: number; cachedReadTokens?: number; cachedWriteTokens?: number; contextUsed: number; contextSize: number }
   | { type: 'title'; title: string }
@@ -196,10 +196,12 @@ async function reportModel($: any): Promise<void> {
 // fails fast with its own message instead of waiting out the switch timeout.
 async function setModel($: any, id: string): Promise<void> {
   let text: string | undefined
+  let failed = false
   try {
     const r = await $.command.run({ command: 'model', args: id })
     if (typeof r?.text === 'string') text = r.text
   } catch (e) {
+    failed = true
     text = e instanceof Error ? e.message : String(e)
   }
   await reportModel($)
@@ -213,6 +215,7 @@ async function setModel($: any, id: string): Promise<void> {
     id,
     ...(model !== undefined ? { model } : {}),
     ...(text ? { text: text.slice(0, 500) } : {}),
+    ...(failed ? { failed: true } : {}),
   })
 }
 

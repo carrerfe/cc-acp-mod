@@ -4,6 +4,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { CcAcpAgent, PROMPT_START_TIMEOUT_MS, type HostLauncher } from "./agent.js";
 import { ModeTracker } from "./host-session.js";
 import { resolveModes } from "./modes.js";
+import { modelSatisfies } from "./models.js";
 import type { Command, ModEvent } from "./protocol.js";
 
 const hostModes = () => {
@@ -968,6 +969,74 @@ test("132: a listed alias that leaves an equivalent model in place succeeds", as
   // already on Opus: /model opus changes nothing, so no model_changed
   emit({ type: "model_set_result", id: "opus", model: "claude-opus-5-5" });
   await expect(p).resolves.toBeDefined();
+});
+
+test("132: a listed model Claude Code rejects is not reported as switched (review finding 4)", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = modelHarness();
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    const emit = h.emits.get(sessionId)!;
+    emit({ type: "model_changed", id: "claude-opus-5-5" });
+    await vi.advanceTimersByTimeAsync(0);
+    // a persisted pin restored on load: "sonnet" is listed, the account refuses it
+    const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "sonnet" });
+    const settled = p.then(() => "ok", (e: Error) => e.message);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(h.sent).toEqual([{ type: "set_model", id: "sonnet" }]);
+    emit({ type: "model_set_result", id: "sonnet", model: "claude-opus-5-5",
+      text: "Model 'sonnet' is not available on your plan", failed: true });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await settled).toBe(
+      "Claude Code did not switch to model sonnet (still claude-opus-5-5): Model 'sonnet' is not available on your plan");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("132: a listed alias needs the effective model to match it, not just any report", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = modelHarness();
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    const emit = h.emits.get(sessionId)!;
+    emit({ type: "model_changed", id: "claude-opus-5-5" });
+    await vi.advanceTimersByTimeAsync(0);
+    const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "haiku" });
+    const settled = p.then(() => "ok", (e: Error) => e.message);
+    await vi.advanceTimersByTimeAsync(10);
+    // an unrelated report does not confirm, and neither does a clean /model
+    // that leaves the CLI on another family
+    emit({ type: "model_changed", id: "claude-sonnet-5-5" });
+    await vi.advanceTimersByTimeAsync(10);
+    emit({ type: "model_set_result", id: "haiku", model: "claude-sonnet-5-5", text: "Set model to Sonnet" });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await settled).toBe(
+      "Claude Code did not switch to model haiku (still claude-sonnet-5-5): Set model to Sonnet");
+
+    // the matching family does confirm, also via model_changed alone
+    const q = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "haiku" });
+    await vi.advanceTimersByTimeAsync(10);
+    emit({ type: "model_changed", id: "claude-haiku-5-5" });
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(q).resolves.toBeDefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("132: modelSatisfies — exact, context suffix, alias family, env override, default", () => {
+  expect(modelSatisfies("claude-opus-5-5", "claude-opus-5-5[1m]")).toBe(true);
+  expect(modelSatisfies("claude-opus-5-5", "claude-opus-5")).toBe(false);
+  expect(modelSatisfies("opus", "claude-opus-5-5")).toBe(true);
+  expect(modelSatisfies("opus", "us.anthropic.claude-opus-5-5-v1:0")).toBe(true);
+  expect(modelSatisfies("opus", "claude-sonnet-5-5")).toBe(false);
+  expect(modelSatisfies("opus", "my-claude-opus-proxy")).toBe(false);
+  const env = { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-5-1" };
+  expect(modelSatisfies("opus", "claude-opus-5-1", env)).toBe(true);
+  expect(modelSatisfies("opus", "claude-opus-5-5", env)).toBe(false);
+  expect(modelSatisfies("default", undefined)).toBe(true);
+  expect(modelSatisfies("sonnet", undefined)).toBe(false);
 });
 
 test("132: ids that are not a single /model argument are rejected without reaching the CLI", async () => {

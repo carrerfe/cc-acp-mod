@@ -69,6 +69,25 @@ export function initialModelId(env: NodeJS.ProcessEnv): string {
   return env.ANTHROPIC_MODEL || BUILT_IN_MODELS[0]!.id;
 }
 
+/**
+ * Whether the model Claude Code reports after `/model <requested>` is the one
+ * asked for: the same id (a context suffix such as `[1m]` allowed), or, for
+ * the opus/sonnet/haiku aliases, a model proven to be that alias — its
+ * ANTHROPIC_DEFAULT_*_MODEL override or a `claude-<alias>-…` id (provider
+ * prefixes such as `us.anthropic.` allowed). `default` has no checkable
+ * target: any report without a `/model` error counts.
+ */
+export function modelSatisfies(requested: string, effective: string | undefined, env: NodeJS.ProcessEnv = {}): boolean {
+  if (requested === "default") return true;
+  if (!effective) return false;
+  if (effective === requested || effective.startsWith(`${requested}[`)) return true;
+  const alias = ALIAS_ENV.find(([a]) => a === requested);
+  if (!alias) return false;
+  const override = env[alias[1]];
+  if (override) return effective === override || effective.startsWith(`${override}[`);
+  return new RegExp(`(^|[./:])claude-${requested}-`).test(effective);
+}
+
 export function resolveModelId(models: ModelInfo[], requested: string): string | undefined {
   if (models.some((m) => m.id === requested)) return requested;
   const words = requested.toLowerCase().split(/[^a-z0-9]+/);
