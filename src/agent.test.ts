@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { createServer } from "node:http";
 import type * as acp from "@agentclientprotocol/sdk";
-import { CcAcpAgent, type HostLauncher } from "./agent.js";
+import { CcAcpAgent, PROMPT_START_TIMEOUT_MS, type HostLauncher } from "./agent.js";
 import { ModeTracker } from "./host-session.js";
 import { resolveModes } from "./modes.js";
 import type { Command, ModEvent } from "./protocol.js";
@@ -194,6 +194,44 @@ test("a prompt reply does not claim native work has ended if a newer native turn
 });
 
 test("cancelling a queued prompt removes it without touching the running turn", async () => {
+test("an uncorrelated prompt fails within the start deadline and fences its queue", async () => {
+  vi.useFakeTimers();
+  const h = harness();
+  try {
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    const first = expect(h.agent.prompt(promptOf(sessionId, "/implement 28"))).rejects.toThrow(/may have run/);
+    const queued = expect(h.agent.prompt(promptOf(sessionId, "queued"))).rejects.toThrow(/Restart/);
+    h.emit({ type: "turn_started", turnId: "expanded", source: "native" });
+    h.emit({ type: "turn_completed", turnId: "expanded", reason: "answer" });
+    await vi.advanceTimersByTimeAsync(PROMPT_START_TIMEOUT_MS);
+    await Promise.all([first, queued]);
+    h.emit({ type: "turn_started", turnId: "late", source: "prompt" });
+    h.emit({ type: "turn_completed", turnId: "late", reason: "answer" });
+    await expect(h.agent.prompt(promptOf(sessionId, "retry"))).rejects.toThrow(/Restart/);
+    expect(h.sent).toEqual([{ type: "prompt", text: "/implement 28" }]);
+    expect(h.terminal.stop).not.toHaveBeenCalled();
+  } finally {
+    await h.agent.close();
+    vi.useRealTimers();
+  }
+});
+
+test("the acceptance deadline does not cap a correlated running turn", async () => {
+  vi.useFakeTimers();
+  const h = harness();
+  try {
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    const result = expect(h.agent.prompt(promptOf(sessionId, "matched"))).resolves.toMatchObject({ stopReason: "end_turn" });
+    h.emit({ type: "turn_started", turnId: "matched", source: "prompt" });
+    await vi.advanceTimersByTimeAsync(2 * PROMPT_START_TIMEOUT_MS);
+    h.emit({ type: "turn_completed", turnId: "matched", reason: "answer" });
+    await result;
+  } finally {
+    await h.agent.close();
+    vi.useRealTimers();
+  }
+});
+
   const h = harness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
   const first = h.agent.prompt(promptOf(sessionId, "one"));

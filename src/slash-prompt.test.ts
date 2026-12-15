@@ -161,13 +161,28 @@ describe("slash prompts", () => {
     expect(t.completions()).toEqual([{ type: "turn_completed", reason: "answer" }]);
   });
 
-  it("emits nothing synthetic when a main-loop turn starts", async () => {
+  it("emits nothing synthetic when an exact main-loop turn starts", async () => {
     const t = await setup("/implement 28\n\nResolve issue", async () => ({}));
-    await t.handlers.get("turn.start")!(t.$, { turnId: "t1" }, async (e: any) => e);
+    await t.handlers.get("turn.start")!(t.$, { turnId: "t1", text: "/implement 28\n\nResolve issue" }, async (e: any) => e);
     await t.advance(5000);
-    expect(t.events.some((e) => e.type === "turn_started")).toBe(true);
+    expect(t.events).toContainEqual({ type: "turn_started", turnId: "t1", source: "prompt" });
     expect(t.completions()).toEqual([]);
     expect(t.chunks()).toEqual([]);
+  });
+
+  it.each([
+    ["Inspect @/tmp/cc-acp-attachment/report.txt", "Inspect [attached report.txt]"],
+    ["/implement 28", "Expanded skill prompt for issue 28"],
+    ["/implement 28", undefined],
+  ])("keeps a transformed or missing hook for %s native, without a synthetic answer", async (prompt, text) => {
+    const t = await setup(prompt, async () => ({}));
+    const pass = async (e: unknown) => e;
+    await t.handlers.get("turn.start")!(t.$, { turnId: "unmatched", text }, pass);
+    await t.handlers.get("turn.complete")!(t.$, { reason: "answer" }, pass);
+    await t.advance(5000);
+    expect(t.events).toContainEqual({ type: "turn_started", turnId: "unmatched", source: "native", reason: "native-queue" });
+    expect(t.completions()).toEqual([{ type: "turn_completed", turnId: "unmatched", reason: "answer" }]);
+    expect(t.processCalls.some((a) => a.includes("send-keys"))).toBe(false);
   });
 
   it("still completes when only a subagent turn starts", async () => {
@@ -208,7 +223,7 @@ describe("slash prompts", () => {
     expect(t.processCalls.some((a) => a.includes("send-keys"))).toBe(false);
     expect(t.completions()).toHaveLength(1);
     const u = await setup("/skill", () => new Promise(() => {}));
-    await u.handlers.get("turn.start")!(u.$, { turnId: "t1" }, async (e: any) => e);
+    await u.handlers.get("turn.start")!(u.$, { turnId: "t1", text: "/skill" }, async (e: any) => e);
     await u.advance(5000);
     expect(u.processCalls.some((a) => a.includes("send-keys"))).toBe(false);
     expect(u.completions()).toEqual([]);

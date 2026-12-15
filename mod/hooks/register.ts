@@ -57,11 +57,12 @@ let probeCommand: string | undefined
 let turnsStarted = 0
 let compactions = 0
 let pendingCommand: ((reply: string | undefined, reason?: string) => void) | undefined
-let pendingPrompt: { text: string; slash: boolean } | undefined
+let pendingPrompt: { text: string; ambiguous: boolean } | undefined
 let probeFile: string | undefined
 let idleMs = DEFAULT_IDLE_MS
 let unownedSince: number | undefined
 let turnActive = false
+let activeNativeTurnId: string | undefined
 let hitMaxTokens = false
 let controlSocket = ''
 let hostInstance = ''
@@ -271,7 +272,7 @@ async function reportCommands($: any): Promise<void> {
 
 function submitPrompt($: any, text: string) {
   const slash = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text)
-  const submission = { text, slash: !!slash }
+  const submission = { text, ambiguous: false }
   pendingPrompt = submission
   if (!slash) {
     void $.prompt.submit({ text, asUser: true }).then((result: { drop?: unknown } | undefined) => {
@@ -297,9 +298,11 @@ function submitPrompt($: any, text: string) {
     if (reply) emit($, { type: 'chunk', kind: 'text', text: reply })
     emit($, { type: 'turn_completed', reason })
   }
+    // An expanded slash prompt and an unrelated native turn are indistinguishable.
+    if (submission.ambiguous && reason !== 'aborted') return
   pendingCommand = finish
   $.clock.after(PANEL_WAIT_MS, async () => {
-    if (settled || turnsStarted !== before || compactions !== compactionsBefore) return
+    if (settled || submission.ambiguous || turnsStarted !== before || compactions !== compactionsBefore) return
     try {
       await hostCallback($, 'escape')
     } catch {}
@@ -525,13 +528,15 @@ export const register: Register = (on) => {
       turnActive = true
       hitMaxTokens = false
       const background = typeof e.text === 'string' && e.text.trimStart().startsWith('<task-notification>')
-      const own = pendingPrompt && !background &&
-        (pendingPrompt.slash || pendingPrompt.text.trim() === e.text?.trim())
+      const own = pendingPrompt && !background && pendingPrompt.text.trim() === e.text?.trim()
+      if (pendingPrompt && !background && !own) pendingPrompt.ambiguous = true
       if (own) {
         pendingPrompt = undefined
         turnsStarted++
       }
-      emit($, { type: 'turn_started', turnId: String(e.turnId), source: own ? 'prompt' : 'native',
+      const turnId = String(e.turnId)
+      activeNativeTurnId = own ? undefined : turnId
+      emit($, { type: 'turn_started', turnId, source: own ? 'prompt' : 'native',
         ...(!own ? { reason: background ? 'background-task' : 'native-queue' } : {}) })
     }
     void reportModel($)
@@ -609,9 +614,11 @@ export const register: Register = (on) => {
       await reportUsage($, e)
       await reportTitle($)
       const reason = e.reason === 'answer' && hitMaxTokens ? 'max_tokens' : e.reason
+      const turnId = e.turnId == null ? activeNativeTurnId : String(e.turnId)
+      if (turnId === activeNativeTurnId) activeNativeTurnId = undefined
       const backgroundAgents = reason === 'answer' ? await countLiveAgents($) : 0
       lastBackgroundCount = backgroundAgents
-      emit($, { type: 'turn_completed', reason, ...(e.turnId != null ? { turnId: String(e.turnId) } : {}),
+      emit($, { type: 'turn_completed', reason, ...(turnId !== undefined ? { turnId } : {}),
         ...(backgroundAgents > 0 ? { backgroundAgents } : {}) })
       if (backgroundAgents > 0) watchAgents($)
     }

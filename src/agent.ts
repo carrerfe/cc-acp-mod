@@ -71,6 +71,7 @@ interface Session {
   promptTurnId?: string;
   nativeTurnId?: string;
   hostWatch?: NodeJS.Timeout;
+  promptStartWatch?: NodeJS.Timeout;
   cancelWatch?: NodeJS.Timeout;
   checkingHost?: boolean;
   stopping?: boolean;
@@ -101,6 +102,7 @@ const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const FAST_VALUES = ["off", "on"];
 const SET_CONFIG_TIMEOUT_MS = 30_000;
 const CANCEL_GRACE_MS = 3_000;
+export const PROMPT_START_TIMEOUT_MS = 30_000;
 export const HOLD_CAP_MS = 10 * 60_000;
 export const HOLD_GRACE_MS = 5_000;
 
@@ -526,13 +528,17 @@ export class CcAcpAgent {
   async prompt(params: acp.PromptRequest, signal?: AbortSignal): Promise<acp.PromptResponse> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
-    if (session.stopping) throw acp.RequestError.internalError({ errorKind: "cli_host_needs_restart" }, "Claude host stopped or blocked. Restart this chat before sending another prompt.");
+    const requirePromptable = () => {
+      if (session.stopping) throw acp.RequestError.internalError({ errorKind: "cli_host_needs_restart" }, "Claude host stopped or blocked. Restart this chat before sending another prompt.");
+    };
+    requirePromptable();
     const converted = promptText(params.prompt, session.attachments);
     const text = typeof converted === "string" && !session.intake ? converted : await this.afterIntake(session, converted);
     return await new Promise<PromptOutcome>((resolve, reject) => {
       const entry: QueuedPrompt = { text, resolve, reject, cancelRequested: false };
       session.queue.push(entry);
       signal?.addEventListener("abort", () => this.cancelPrompt(session, entry), { once: true });
+    requirePromptable();
       this.startNext(session);
     });
   }
@@ -574,6 +580,14 @@ export class CcAcpAgent {
     const terminal = session.host.terminal;
     if (terminal?.startupStatus) {
       session.hostWatch = setInterval(() => {
+    session.promptStartWatch = setTimeout(() => {
+      if (session.current !== next || session.promptTurnId !== undefined || session.hold) return;
+      // The Mod may still consume this submission. Fence the queue instead of
+      // sending a new prompt whose completion could be confused with this one.
+      void this.stopBlockedTurn(session,
+        "Claude Code did not report a matching turn for this prompt. It may have run. Restart this chat before retrying.",
+        false, false);
+    }, PROMPT_START_TIMEOUT_MS).unref();
         if (session.checkingHost || session.current !== next || session.stopping) return;
         session.checkingHost = true;
         void terminal.startupStatus!().then((status) => {
@@ -598,10 +612,11 @@ export class CcAcpAgent {
   private clearTurnWatch(session: Session): void {
     clearInterval(session.hostWatch);
     clearTimeout(session.cancelWatch);
-    session.hostWatch = session.cancelWatch = undefined;
+    clearTimeout(session.promptStartWatch);
+    session.hostWatch = session.cancelWatch = session.promptStartWatch = undefined;
   }
 
-  private async stopBlockedTurn(session: Session, message: string, cancel = false): Promise<void> {
+  private async stopBlockedTurn(session: Session, message: string, cancel = false, stopHost = true): Promise<void> {
     if (session.stopping) return;
     session.stopping = true;
     const current = session.current;
@@ -612,10 +627,12 @@ export class CcAcpAgent {
     const queued = session.queue.splice(0);
     let stopped = false;
     try {
-      await session.host.terminal!.stop();
-      stopped = true;
+      if (stopHost) {
+        await session.host.terminal!.stop();
+        stopped = true;
+      }
     } catch {}
-    const error = acp.RequestError.internalError({ errorKind: "cli_host_needs_restart" }, stopped ? message : "Claude Code did not respond and its exit could not be verified. Use Restart before retrying.");
+    const error = acp.RequestError.internalError({ errorKind: "cli_host_needs_restart" }, stopped || !stopHost ? message : "Claude Code did not respond and its exit could not be verified. Use Restart before retrying.");
     for (const toolCallId of session.tools.keys()) {
       void this.client.sessionUpdate({
         sessionId: session.host.sessionId,
@@ -886,6 +903,8 @@ export class CcAcpAgent {
       if (session.hold) {
         session.hold.turnRunning = true;
         clearTimeout(session.hold.grace);
+        clearTimeout(session.promptStartWatch);
+        session.promptStartWatch = undefined;
       }
     } else if (event.type === "background_agents" && session?.hold) {
       session.hold.count = event.count;
@@ -916,6 +935,8 @@ export class CcAcpAgent {
         event.turnId === session.promptTurnId && session.nativeTurnId === undefined;
       session.promptTurnId = undefined;
       const done = session.current;
+      clearTimeout(session.promptStartWatch);
+      session.promptStartWatch = undefined;
       for (const pending of [...session.pendingPermissions.values()]) pending.reject();
       const stopReason = done.cancelRequested && event.reason !== "error" ? "cancelled" : STOP_REASONS[event.reason];
       const turnUsage = session.turnUsage;
