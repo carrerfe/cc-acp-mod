@@ -81,7 +81,7 @@ class StdioBridge extends BaseBridge {
   constructor(server: acp.McpServerStdio) {
     super();
     this.child = spawn(server.command, server.args, {
-      env: { ...process.env, ...Object.fromEntries(server.env.map((e) => [e.name, e.value])) },
+      env: { ...process.env, ...Object.fromEntries((server.env ?? []).map((e) => [e.name, e.value])) },
       stdio: ["pipe", "pipe", "ignore"],
     });
     createInterface({ input: this.child.stdout }).on("line", (line) => {

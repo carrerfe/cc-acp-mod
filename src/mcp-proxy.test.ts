@@ -30,11 +30,11 @@ async function startProxy(sessionId: string, names: string[]) {
   return { proxy, config: proxy.register(sessionId, names) };
 }
 
-async function rpc(url: string, method = "tools/list", id = 1) {
+async function rpc(url: string, method = "tools/list", id = 1, params?: object) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id, method }),
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
   });
   return { status: res.status, body: (await res.json()) as { result?: Record<string, unknown>; error?: { message: string } } };
 }
@@ -68,15 +68,34 @@ test("http server event-stream responses are streamed through", async () => {
   expect(await res.text()).toContain('"ok":true');
 });
 
-test("stdio server is spawned and bridged", async () => {
+test("legacy stdio without env initializes, lists and calls; detach reaps it before reattach", async () => {
   const { proxy, config } = await startProxy("s1", ["local"]);
-  proxy.setClient("s1", [
-    { name: "local", command: process.execPath, args: [fileURLToPath(new URL("./testing/echo-mcp-stdio.mjs", import.meta.url))], env: [] },
-  ]);
-  expect((await rpc(config.local!.url, "initialize")).body.result).toEqual({ via: "stdio", method: "initialize" });
-  expect((await rpc(config.local!.url, "tools/list", 2)).body.result).toEqual({ via: "stdio", method: "tools/list" });
-  const notification = await fetch(config.local!.url, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
-  expect(notification.status).toBe(202);
+  const legacy = {
+    name: "local", command: process.execPath,
+    args: [fileURLToPath(new URL("./testing/echo-mcp-stdio.mjs", import.meta.url))],
+  } as acp.McpServerStdio;
+  const url = config.local!.url;
+  async function connect() {
+    proxy.setClient("s1", [legacy]);
+    const init = await rpc(url, "initialize", 1, {
+      protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" },
+    });
+    expect(init.body.result).toMatchObject({ protocolVersion: "2025-03-26", serverInfo: { name: "echo" } });
+    const notification = await fetch(url, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
+    expect(notification.status).toBe(202);
+    expect((await rpc(url, "tools/list", 2)).body.result).toMatchObject({ tools: [{ name: "echo" }] });
+    const call = await rpc(url, "tools/call", 3, { name: "echo", arguments: { text: "hello" } });
+    expect(call.body.result).toMatchObject({ content: [{ type: "text", text: "hello" }], pid: expect.any(Number) });
+    return call.body.result!.pid as number;
+  }
+  const first = await connect();
+  proxy.detach("s1");
+  expect((await rpc(url)).body.error?.message).toBe(DISCONNECTED_MESSAGE);
+  await expect.poll(() => {
+    try { process.kill(first, 0); return false; }
+    catch (err) { return (err as NodeJS.ErrnoException).code === "ESRCH"; }
+  }).toBe(true);
+  expect(await connect()).not.toBe(first);
 });
 
 test("legacy SSE server is bridged", async () => {
