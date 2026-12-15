@@ -217,10 +217,18 @@ export async function switchModel(
   host.channel.send({ type: "set_model", id });
   const deadline = Date.now() + SET_MODEL_TIMEOUT_MS;
   let done = false;
-  void changed.then(() => (done = true));
+  let failure: unknown;
+  void changed.then(
+    () => (done = true),
+    (err: unknown) => {
+      failure = err;
+      done = true;
+    },
+  );
   while (!done && Date.now() < deadline) {
     await sleep(CONFIRM_AFTER_MS);
     if (!done) await enter().catch(() => {});
   }
+  if (failure) throw failure;
   if (!done) throw new Error(`Model did not switch to ${id}`);
 }

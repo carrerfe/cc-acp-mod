@@ -65,3 +65,18 @@ test("rejects after the timeout when the change never arrives", async () => {
   await assertion;
   expect(enters.calls.length).toBeGreaterThanOrEqual(29);
 });
+
+test("132: a rejected change stops pressing Enter and rethrows the Mod's reason", async () => {
+  const { host } = makeHost();
+  let fail!: (e: Error) => void;
+  const changed = new Promise<void>((_r, j) => (fail = j));
+  const pending = switchModel(host, "claude-bogus-9", changed, enter);
+  const settled = pending.then(() => "ok", (e: Error) => e.message);
+  await vi.advanceTimersByTimeAsync(1_000);
+  fail(new Error("Claude Code did not switch to model claude-bogus-9"));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await settled).toBe("Claude Code did not switch to model claude-bogus-9");
+  const presses = enters.calls.length;
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(enters.calls.length).toBe(presses);
+});

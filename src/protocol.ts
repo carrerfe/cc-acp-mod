@@ -39,6 +39,8 @@ export type ModEvent =
   | { type: "turn_completed"; reason: TurnReason; backgroundAgents?: number }
   | { type: "background_agents"; count: number }
   | { type: "model_changed"; id: string }
+  /** Outcome of a `set_model` command: the model after `/model <id>` ran, and the command's output. */
+  | { type: "model_set_result"; id: string; model?: string; text?: string }
   | { type: "config_changed"; option: "effort" | "fast"; value: string }
   | { type: "usage"; inputTokens: number; outputTokens: number; cachedReadTokens?: number; cachedWriteTokens?: number; contextUsed: number; contextSize: number }
   | { type: "title"; title: string }

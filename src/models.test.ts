@@ -49,3 +49,15 @@ test("resolveModelId matches exact ids and maps full model names to their alias"
   expect(resolveModelId(models, "gpt-5")).toBeUndefined();
   expect(resolveModelId(models, "claude-default-1")).toBeUndefined();
 });
+
+
+test("132: alias env targets are listed and isModelId guards /model arguments", async () => {
+  const { buildModelList, isModelId } = await import("./models.js");
+  const ids = buildModelList({ ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-5-5",
+    ANTHROPIC_DEFAULT_OPUS_MODEL: "bad id" } as NodeJS.ProcessEnv,
+    [{ id: "claude-opus-5-5", name: "claude-opus-5-5" }]).map((m) => m.id);
+  expect(ids).toEqual(["default", "opus", "sonnet", "haiku", "claude-sonnet-5-5", "claude-opus-5-5"]);
+  for (const ok of ["claude-opus-5-5", "claude-opus-5-5[1m]", "us.anthropic.claude-opus-5-5-v1:0",
+    "arn:aws:bedrock:us-east-1:123:inference-profile/x", "opus"]) expect(isModelId(ok)).toBe(true);
+  for (const bad of ["", "a b", "x\ny", "-x", "a\"b", "a'b", "a".repeat(201)]) expect(isModelId(bad)).toBe(false);
+});

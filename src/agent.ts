@@ -4,7 +4,7 @@ import { claudeLoggedIn, terminalAuthMethods } from "./auth.js";
 import { formAnswers, questionForm } from "./ask-user-question.js";
 import { McpProxy, type HostMcpServer } from "./mcp-proxy.js";
 import { launchHostSession, switchModel, MODE_PROBE_COMMAND, type HostSession, type ModeTracker } from "./host-session.js";
-import { MODEL_CONFIG_ID, buildModelList, initialModelId, resolveModelId, type ModelInfo } from "./models.js";
+import { MODEL_CONFIG_ID, buildModelList, initialModelId, isModelId, resolveModelId, type ModelInfo } from "./models.js";
 import { switchMode, toAcpModeState } from "./modes.js";
 import { SessionAttachments, promptText } from "./prompt-content.js";
 import { TaskPlan, bashOutput, diffContent, planEntries, toolInfo } from "./tool-mapping.js";
@@ -70,6 +70,8 @@ interface Session {
   models: ModelInfo[];
   currentModel: string;
   modelWaiters: Map<string, () => void>;
+  /** Pending `set_model` outcomes, keyed by the requested id. */
+  modelResults: Map<string, (result: { model?: string; text?: string }) => void>;
   effort: string;
   fast: string;
   configWaiters: Map<string, () => void>;
@@ -175,6 +177,8 @@ function availableCommands(commands: SlashCommand[]): acp.AvailableCommand[] {
 
 export class CcAcpAgent {
   private readonly sessions = new Map<string, Session>();
+  /** Full model ids Claude Code confirmed in this process; offered to every later session. */
+  private readonly learnedModels = new Map<string, ModelInfo>();
   private formElicitation = false;
   private terminalOutput = false;
   private readonly starting = new Set<string>();
@@ -310,9 +314,10 @@ export class CcAcpAgent {
       queue: [],
       taskPlan: new TaskPlan(),
       tools: new Map(),
-      models: buildModelList(env),
+      models: buildModelList(env, this.learnedModels.values()),
       currentModel: initialModelId(env),
       modelWaiters: new Map(),
+      modelResults: new Map(),
       effort: "high",
       fast: "off",
       configWaiters: new Map(),
@@ -338,28 +343,48 @@ export class CcAcpAgent {
     }
     if (params.configId !== MODEL_CONFIG_ID) throw new Error(`Unknown config option ${params.configId}`);
     const id = String(params.value);
-    if (!session.models.some((m) => m.id === id)) throw new Error(`Unknown model ${id}`);
-    await this.applyModel(session, id);
+    // Any id Claude Code accepts: listed ids switch as before; others go to
+    // `/model <id>` and must be confirmed by the CLI (see applyModel).
+    const listed = session.models.some((m) => m.id === id);
+    if (!listed && !isModelId(id)) throw new Error(`Unknown model ${id}`);
+    await this.applyModel(session, id, !listed);
     return { configOptions: configOptions(session) };
   }
 
   async setSessionModel(params: { sessionId: string; modelId: string }): Promise<Record<string, never>> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw acp.RequestError.invalidParams(undefined, `Unknown session ${params.sessionId}`);
-    const id = resolveModelId(session.models, params.modelId);
+    const listedId = resolveModelId(session.models, params.modelId);
+    const id = listedId ?? (isModelId(params.modelId) ? params.modelId : undefined);
     if (!id) throw acp.RequestError.invalidParams(undefined, `Unknown model ${params.modelId}`);
-    await this.applyModel(session, id);
+    await this.applyModel(session, id, !listedId);
     return {};
   }
 
-  private async applyModel(session: Session, id: string): Promise<void> {
+  /**
+   * `strict`: the id is not in the offered list, so only Claude Code can say
+   * whether it is valid. The switch then waits for the Mod's
+   * `model_set_result` and succeeds only when the CLI is on that id (a
+   * context suffix such as `[1m]` allowed); otherwise it fails with
+   * `/model`'s own output. A listed id (alias, configured id) succeeds on
+   * any model report, or when `/model` left an equivalent model in place.
+   */
+  private async applyModel(session: Session, id: string, strict = false): Promise<void> {
     if (id === session.currentModel) return;
     this.requireExternalIdle(session);
-    const changed = new Promise<void>((resolve) => session.modelWaiters.set(id, resolve));
+    const changed = new Promise<void>((resolve, reject) => {
+      if (!strict) session.modelWaiters.set(id, resolve);
+      session.modelResults.set(id, ({ model, text }) => {
+        if (!strict || model === id || model?.startsWith(`${id}[`)) return resolve();
+        const now = model ? ` (still ${model})` : "";
+        reject(new Error(`Claude Code did not switch to model ${id}${now}${text ? `: ${text}` : ""}`));
+      });
+    });
     try {
       await switchModel(session.host, id, changed, async () => { await session.host.terminal?.enter(); });
     } finally {
       session.modelWaiters.delete(id);
+      session.modelResults.delete(id);
     }
   }
 
@@ -676,10 +701,13 @@ export class CcAcpAgent {
       if (event.id === session.currentModel) return;
       session.currentModel = event.id;
       if (!session.models.some((m) => m.id === event.id)) session.models.push({ id: event.id, name: event.id });
+      if (!this.learnedModels.has(event.id) && isModelId(event.id)) this.learnedModels.set(event.id, { id: event.id, name: event.id });
       await this.client.sessionUpdate({
         sessionId,
         update: { sessionUpdate: "config_option_update", configOptions: configOptions(session) },
       });
+    } else if (event.type === "model_set_result" && session) {
+      session.modelResults.get(event.id)?.({ model: event.model, text: event.text });
     } else if (event.type === "config_changed" && session) {
       session[event.option] = event.value;
       session.configWaiters.get(`${event.option}:${event.value}`)?.();

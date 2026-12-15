@@ -36,12 +36,33 @@ export function parseModelConfig(raw: string | undefined): ModelInfo[] {
     }));
 }
 
-export function buildModelList(env: NodeJS.ProcessEnv): ModelInfo[] {
+/** Claude Code's alias overrides: when set, the full ids the aliases point at. */
+const ALIAS_ENV: [alias: string, env: string][] = [
+  ["opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"],
+  ["sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"],
+  ["haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+];
+
+export function buildModelList(env: NodeJS.ProcessEnv, learned: Iterable<ModelInfo> = []): ModelInfo[] {
   const byId = new Map(BUILT_IN_MODELS.map((m) => [m.id, m]));
   for (const m of parseModelConfig(env.CLAUDE_MODEL_CONFIG)) byId.set(m.id, m);
   const initial = env.ANTHROPIC_MODEL;
   if (initial && !byId.has(initial)) byId.set(initial, { id: initial, name: initial });
+  for (const [alias, key] of ALIAS_ENV) {
+    const id = env[key];
+    if (id && isModelId(id) && !byId.has(id)) byId.set(id, { id, name: id, description: `${alias} (${key})` });
+  }
+  for (const m of learned) if (!byId.has(m.id)) byId.set(m.id, m);
   return [...byId.values()];
+}
+
+/**
+ * Whether a string is safe to hand to `/model <id>` as one argument: model
+ * ids, provider ids (`us.anthropic.…`, ARNs, `vertex/…`) and the `[1m]`
+ * context suffix pass; whitespace, quotes and control characters do not.
+ */
+export function isModelId(id: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,199}$/.test(id);
 }
 
 export function initialModelId(env: NodeJS.ProcessEnv): string {

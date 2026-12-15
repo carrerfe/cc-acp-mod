@@ -296,7 +296,9 @@ test("session/set_model is a no-op for the current model and rejects unknown mod
   const { sessionId } = await agent.newSession({ cwd: "/", mcpServers: [] });
   expect(await agent.setSessionModel({ sessionId, modelId: "default" })).toEqual({});
   expect(sent).toEqual([]);
-  await expect(agent.setSessionModel({ sessionId, modelId: "gpt-5" })).rejects.toMatchObject({ code: -32602 });
+  // 132: well-formed unlisted ids go to `/model` (see below); only ids that
+  // cannot be one /model argument are invalid params up front
+  await expect(agent.setSessionModel({ sessionId, modelId: "gpt 5; /exit" })).rejects.toMatchObject({ code: -32602 });
   await expect(agent.setSessionModel({ sessionId: "nope", modelId: "sonnet" })).rejects.toMatchObject({ code: -32602 });
 });
 
@@ -813,4 +815,87 @@ describe("background subagent hold", () => {
     expect(h.updates).toContainEqual({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" }, _meta: { claudeCode: { parentToolUseId: "agent1" } } });
     expect(h.updates).toContainEqual(expect.objectContaining({ sessionUpdate: "tool_call_update", toolCallId: "b1", status: "completed", _meta: { claudeCode: { parentToolUseId: "agent1" } } }));
   });
+});
+
+
+function modelHarness() {
+  const sent: Command[] = [];
+  const updates: any[] = [];
+  const emits = new Map<string, (e: ModEvent) => void>();
+  const launch: HostLauncher = async ({ sessionId, onEvent }) => {
+    emits.set(sessionId, (e) => onEvent(e, new ModeTracker("default")));
+    return { sessionId, ...hostModes(), channel: { send: (c) => void sent.push(c), close: async () => {} } };
+  };
+  const agent = new CcAcpAgent({ sessionUpdate: async (p) => void updates.push(p.update) }, "0", launch);
+  return { agent, sent, updates, emits };
+}
+const modelValues = (opts: any) => opts.find((o: any) => o.id === "model").options.map((o: any) => o.value);
+
+test("132: an unlisted full model id is switched via /model, confirmed, listed and remembered", async () => {
+  const h = modelHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  const emit = h.emits.get(sessionId)!;
+  emit({ type: "model_changed", id: "claude-opus-5-5" }); // CLI startup report
+  await tick();
+  const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "claude-sonnet-5-5" });
+  await tick();
+  expect(h.sent).toEqual([{ type: "set_model", id: "claude-sonnet-5-5" }]);
+  emit({ type: "model_changed", id: "claude-sonnet-5-5" });
+  emit({ type: "model_set_result", id: "claude-sonnet-5-5", model: "claude-sonnet-5-5" });
+  const res = await p;
+  const opt = res.configOptions.find((o: any) => o.id === "model") as any;
+  expect(opt.currentValue).toBe("claude-sonnet-5-5");
+  expect(modelValues(res.configOptions)).toEqual(
+    expect.arrayContaining(["default", "opus", "claude-opus-5-5", "claude-sonnet-5-5"]));
+  // a later session in the same process offers the confirmed full ids
+  const second = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  expect(modelValues(second.configOptions)).toEqual(
+    expect.arrayContaining(["claude-opus-5-5", "claude-sonnet-5-5"]));
+});
+
+test("132: an id Claude Code refuses fails fast with /model's output, model unchanged", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = modelHarness();
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    const emit = h.emits.get(sessionId)!;
+    emit({ type: "model_changed", id: "claude-opus-5-5" });
+    await vi.advanceTimersByTimeAsync(0);
+    const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "claude-bogus-9" });
+    const settled = p.then(() => "ok", (e: Error) => e.message);
+    await vi.advanceTimersByTimeAsync(10);
+    // an unrelated model report must not count as confirmation
+    emit({ type: "model_changed", id: "claude-haiku-5-5" });
+    await vi.advanceTimersByTimeAsync(10);
+    emit({ type: "model_set_result", id: "claude-bogus-9", model: "claude-haiku-5-5",
+      text: "Model 'claude-bogus-9' not found" });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await settled).toBe(
+      "Claude Code did not switch to model claude-bogus-9 (still claude-haiku-5-5): Model 'claude-bogus-9' not found");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("132: a listed alias that leaves an equivalent model in place succeeds", async () => {
+  const h = modelHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  const emit = h.emits.get(sessionId)!;
+  emit({ type: "model_changed", id: "claude-opus-5-5" });
+  await tick();
+  const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "opus" });
+  await tick();
+  // already on Opus: /model opus changes nothing, so no model_changed
+  emit({ type: "model_set_result", id: "opus", model: "claude-opus-5-5" });
+  await expect(p).resolves.toBeDefined();
+});
+
+test("132: ids that are not a single /model argument are rejected without reaching the CLI", async () => {
+  const h = modelHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  for (const bad of ["claude opus", "x\n/exit", "", "-rf", "a\"b"]) {
+    await expect(h.agent.setSessionConfigOption({ sessionId, configId: "model", value: bad }))
+      .rejects.toThrow(/Unknown model/);
+  }
+  expect(h.sent).toEqual([]);
 });

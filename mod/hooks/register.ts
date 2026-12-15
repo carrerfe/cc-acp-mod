@@ -22,6 +22,7 @@ type Event =
   | { type: 'turn_completed'; reason: string; backgroundAgents?: number }
   | { type: 'background_agents'; count: number }
   | { type: 'model_changed'; id: string }
+  | { type: 'model_set_result'; id: string; model?: string; text?: string }
   | { type: 'config_changed'; option: 'effort' | 'fast'; value: string }
   | { type: 'usage'; inputTokens: number; outputTokens: number; cachedReadTokens?: number; cachedWriteTokens?: number; contextUsed: number; contextSize: number }
   | { type: 'title'; title: string }
@@ -188,6 +189,31 @@ async function reportModel($: any): Promise<void> {
   } catch {}
 }
 
+// Run `/model <id>`, report a change as usual, then tell the Adapter what the
+// CLI ended up on and what `/model` printed, so an id Claude Code refuses
+// fails fast with its own message instead of waiting out the switch timeout.
+async function setModel($: any, id: string): Promise<void> {
+  let text: string | undefined
+  try {
+    const r = await $.command.run({ command: 'model', args: id })
+    if (typeof r?.text === 'string') text = r.text
+  } catch (e) {
+    text = e instanceof Error ? e.message : String(e)
+  }
+  await reportModel($)
+  let model: string | undefined
+  try {
+    const m = await $.session.model()
+    if (typeof m === 'string') model = m
+  } catch {}
+  emit($, {
+    type: 'model_set_result',
+    id,
+    ...(model !== undefined ? { model } : {}),
+    ...(text ? { text: text.slice(0, 500) } : {}),
+  })
+}
+
 async function reportUsage($: any, e: any): Promise<void> {
   const u = e.usage
   if (!u || typeof u.input_tokens !== 'number' || typeof u.output_tokens !== 'number') return
@@ -293,10 +319,7 @@ function runCommand(
     pendingQuestions.clear()
     void $.turn.abort().catch(() => {})
   } else if (command.type === 'set_model' && command.id !== undefined) {
-    void $.command
-      .run({ command: 'model', args: command.id })
-      .then(() => reportModel($))
-      .catch(() => reportModel($))
+    void setModel($, command.id)
   } else if ((command.type === 'set_effort' || command.type === 'set_fast') && command.value !== undefined) {
     const option = command.type === 'set_effort' ? 'effort' : 'fast'
     const value = command.value
