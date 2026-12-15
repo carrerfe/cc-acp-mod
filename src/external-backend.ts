@@ -128,6 +128,7 @@ export class ExternalBackend implements TerminalBackend {
       async release() { await invoke("release"); },
       async enter() { throw new Error("External backend cannot confirm an unidentified dialog"); },
       shiftTab: () => write(Buffer.from("\x1b[Z")),
+      ctrlB: () => write(Buffer.from("\x02")),
       async typeCommand(text) {
         await write(Buffer.from(text));
         await sleep(200);

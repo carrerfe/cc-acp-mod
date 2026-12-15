@@ -903,3 +903,81 @@ test("132: ids that are not a single /model argument are rejected without reachi
   }
   expect(h.sent).toEqual([]);
 });
+
+function backgroundHarness(withKeys = true) {
+  const keys: string[] = [];
+  let emit!: (e: ModEvent) => void;
+  let onCtrlB: () => void = () => {};
+  const launch: HostLauncher = async ({ sessionId, onEvent }) => {
+    emit = (e) => onEvent(e, new ModeTracker("default"));
+    return {
+      sessionId, ...hostModes(),
+      channel: { send: () => {}, close: async () => {} },
+      terminal: {
+        running: true, start: async () => {}, stop: async () => {}, release: async () => {},
+        enter: async () => {}, shiftTab: async () => {}, typeCommand: async () => {},
+        ...(withKeys ? { ctrlB: async () => { keys.push("C-b"); onCtrlB(); } } : {}),
+      },
+    } as any;
+  };
+  const agent = new CcAcpAgent({ sessionUpdate: async () => {} }, "0", launch);
+  return { agent, keys, emit: (e: ModEvent) => emit(e), setOnCtrlB: (f: () => void) => (onCtrlB = f) };
+}
+
+test("105: initialize advertises the background capability", async () => {
+  const h = backgroundHarness();
+  const init = await h.agent.initialize({ protocolVersion: 1, clientCapabilities: {} } as any);
+  expect((init.agentCapabilities as any)._meta).toEqual({ "cc-acp/backgroundTasks": true });
+});
+
+test("105: _cc-acp/background presses Ctrl+B and confirms when the tool call returns", async () => {
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  void h.agent.prompt(promptOf(sessionId, "run it"));
+  await tick();
+  h.emit({ type: "turn_started", turnId: "t1" });
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: { command: "sleep 600" } });
+  await tick();
+  h.setOnCtrlB(() => setTimeout(() => h.emit({ type: "tool_finished", toolUseId: "tu1", isError: false,
+    result: "Command running in background with ID: b1" }), 50));
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "tu1" })).resolves.toEqual({ backgrounded: ["tu1"] });
+  expect(h.keys).toEqual(["C-b"]);
+});
+
+test("105: _cc-acp/background refuses without a running turn, an unknown call or key support", async () => {
+  const h = backgroundHarness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  await expect(h.agent.backgroundTool({ sessionId })).rejects.toMatchObject({ code: -32602, message: "No running turn" });
+  void h.agent.prompt(promptOf(sessionId, "run it"));
+  await tick();
+  h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Bash", input: {} });
+  await tick();
+  await expect(h.agent.backgroundTool({ sessionId, toolCallId: "nope" }))
+    .rejects.toMatchObject({ message: "Tool call nope is not running" });
+  expect(h.keys).toEqual([]);
+
+  const n = backgroundHarness(false);
+  const s2 = (await n.agent.newSession({ cwd: "/", mcpServers: [] })).sessionId;
+  void n.agent.prompt(promptOf(s2, "x"));
+  await tick();
+  n.emit({ type: "tool_started", toolUseId: "tu2", tool: "Bash", input: {} });
+  await tick();
+  await expect(n.agent.backgroundTool({ sessionId: s2 })).rejects.toThrow(/cannot receive keys/);
+});
+
+test("105: _cc-acp/background fails when the CLI keeps the call in the foreground", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = backgroundHarness();
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    void h.agent.prompt(promptOf(sessionId, "run it"));
+    await vi.advanceTimersByTimeAsync(0);
+    h.emit({ type: "tool_started", toolUseId: "tu1", tool: "Read", input: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    const r = h.agent.backgroundTool({ sessionId }).then(() => "ok", (e: Error) => e.message);
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(await r).toBe("Claude Code did not move the command to the background");
+  } finally {
+    vi.useRealTimers();
+  }
+});

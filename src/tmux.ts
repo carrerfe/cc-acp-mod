@@ -43,6 +43,11 @@ export async function pressShiftTab(sessionId: string): Promise<void> {
   await tmux("send-keys", "-t", sessionName(sessionId), "BTab");
 }
 
+export async function pressCtrlB(sessionId: string): Promise<void> {
+  // send-keys delivers C-b to the pane; it is not read as the tmux prefix
+  await tmux("send-keys", "-t", sessionName(sessionId), "C-b");
+}
+
 export async function typeCommand(sessionId: string, text: string): Promise<void> {
   const target = sessionName(sessionId);
   await tmux("send-keys", "-t", target, "-l", text);
@@ -100,6 +105,7 @@ export const tmuxBackend: TerminalBackend = {
       release: async () => {},
       enter: () => sendEnter(sessionId),
       shiftTab: () => pressShiftTab(sessionId),
+      ctrlB: () => pressCtrlB(sessionId),
       typeCommand: (text) => typeCommand(sessionId, text),
     };
   },

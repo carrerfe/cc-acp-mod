@@ -150,6 +150,12 @@ function modelOption(session: Pick<Session, "models" | "currentModel">): acp.Ses
   };
 }
 
+/** Advertised in agentCapabilities._meta: `_cc-acp/background` is available. */
+export const BACKGROUND_CAPABILITY = "cc-acp/backgroundTasks";
+export const BACKGROUND_METHOD = "_cc-acp/background";
+const BACKGROUND_CONFIRM_MS = 10_000;
+const BACKGROUND_POLL_MS = 100;
+
 const MODE_REPORT_TIMEOUT_MS = 5_000;
 const KEY_SETTLE_MS = 150;
 const PROBE_DRAIN_MS = 500;
@@ -204,7 +210,7 @@ export class CcAcpAgent {
       protocolVersion: acp.PROTOCOL_VERSION,
       authMethods: authMethods as acp.InitializeResponse["authMethods"],
       agentInfo: { name: "cc-acp", title: "Claude Code (cc-acp)", version: this.version },
-      agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {}, list: {}, resume: {}, close: {}, delete: {}, additionalDirectories: {} }, promptCapabilities: { image: true, embeddedContext: true }, mcpCapabilities: { http: true, sse: true } },
+      agentCapabilities: { _meta: { [BACKGROUND_CAPABILITY]: true }, loadSession: true, sessionCapabilities: { fork: {}, list: {}, resume: {}, close: {}, delete: {}, additionalDirectories: {} }, promptCapabilities: { image: true, embeddedContext: true }, mcpCapabilities: { http: true, sse: true } },
     };
   }
 
@@ -353,6 +359,34 @@ export class CcAcpAgent {
     if (!listed && !isModelId(id)) throw new acp.RequestError(-32602, `Unknown model ${id}`);
     await this.applyModel(session, id, !listed);
     return { configOptions: configOptions(session) };
+  }
+
+  /**
+   * `_cc-acp/background`: press Ctrl+B in the CLI, which moves every in-flight
+   * foreground Bash command and subagent to the background (the CLI has no
+   * per-call variant). `toolCallId` names the call the client expects to
+   * move; it must be running. Confirmed when the targeted calls return (their
+   * result then reads "running in the background").
+   */
+  async backgroundTool(params: { sessionId: string; toolCallId?: string }): Promise<{ backgrounded: string[] }> {
+    const session = this.sessions.get(params.sessionId);
+    if (!session) throw acp.RequestError.invalidParams(undefined, `Unknown session ${params.sessionId}`);
+    if (!session.current) throw new acp.RequestError(-32602, "No running turn");
+    const running = [...session.tools.keys()];
+    const targets = params.toolCallId === undefined ? running : running.filter((id) => id === params.toolCallId);
+    if (targets.length === 0) {
+      throw new acp.RequestError(-32602, params.toolCallId === undefined
+        ? "No running tool call to move to the background"
+        : `Tool call ${params.toolCallId} is not running`);
+    }
+    const terminal = session.host.terminal;
+    if (!terminal?.ctrlB) throw new acp.RequestError(-32603, "This Claude Code terminal cannot receive keys");
+    await terminal.ctrlB();
+    const deadline = Date.now() + BACKGROUND_CONFIRM_MS;
+    while (Date.now() < deadline && targets.every((id) => session.tools.has(id))) await sleep(BACKGROUND_POLL_MS);
+    const moved = targets.filter((id) => !session.tools.has(id));
+    if (moved.length === 0) throw new acp.RequestError(-32603, "Claude Code did not move the command to the background");
+    return { backgrounded: moved };
   }
 
   async setSessionModel(params: { sessionId: string; modelId: string }): Promise<Record<string, never>> {

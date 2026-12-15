@@ -39,6 +39,11 @@ export function serveAgent(stream: acp.Stream, version: string, launch: HostLaun
       (ctx) => agent!.setSessionModel(ctx.params),
     )
     .onRequest(AGENT_METHODS.session_prompt, (ctx) => agent!.prompt(ctx.params, ctx.signal))
+    .onRequest(
+      "_cc-acp/background",
+      (params) => params as Parameters<CcAcpAgent["backgroundTool"]>[0],
+      (ctx) => agent!.backgroundTool(ctx.params),
+    )
     .onRequest("_session/steering", (params) => params as Parameters<CcAcpAgent["steer"]>[0], (ctx) => agent!.steer(ctx.params))
     .onNotification(AGENT_METHODS.session_cancel, (ctx) => agent!.cancel(ctx.params))
     .connect(stream);

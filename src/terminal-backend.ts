@@ -18,6 +18,8 @@ export interface TerminalClaim {
   release(): Promise<void>;
   enter(): Promise<void>;
   shiftTab(): Promise<void>;
+  /** Ctrl+B: Claude Code moves its in-flight foreground Bash commands and subagents to the background. */
+  ctrlB?(): Promise<void>;
   typeCommand(text: string): Promise<void>;
 }
 
