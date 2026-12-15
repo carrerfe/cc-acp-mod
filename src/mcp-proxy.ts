@@ -2,14 +2,16 @@ import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
 import { chmod, unlink } from "node:fs/promises";
+import { basename } from "node:path";
 import { text } from "node:stream/consumers";
+import { pathToFileURL } from "node:url";
 import type * as acp from "@agentclientprotocol/sdk";
 
 export const DISCONNECTED_MESSAGE = "Client disconnected: the MCP server is unavailable until a Client attaches to this session";
 
 const JSONRPC_SERVER_ERROR = -32000;
 
-type JsonRpc = { jsonrpc?: string; id?: number | string | null; method?: string; result?: unknown; error?: unknown };
+type JsonRpc = { jsonrpc?: string; id?: number | string | null; method?: string; params?: Record<string, unknown>; result?: unknown; error?: unknown };
 
 interface Bridge {
   send(message: JsonRpc): Promise<JsonRpc | undefined>;
@@ -78,7 +80,7 @@ abstract class BaseBridge implements Bridge {
 class StdioBridge extends BaseBridge {
   private readonly child;
 
-  constructor(server: acp.McpServerStdio) {
+  constructor(server: acp.McpServerStdio, private readonly cwd: string) {
     super();
     this.child = spawn(server.command, server.args, {
       env: { ...process.env, ...Object.fromEntries((server.env ?? []).map((e) => [e.name, e.value])) },
@@ -86,7 +88,12 @@ class StdioBridge extends BaseBridge {
     });
     createInterface({ input: this.child.stdout }).on("line", (line) => {
       try {
-        this.pending.settle(JSON.parse(line) as JsonRpc);
+        const message = JSON.parse(line) as JsonRpc;
+        if (typeof message.method !== "string") {
+          this.pending.settle(message);
+        } else if (message.id !== undefined) {
+          this.answerRequest(message);
+        }
       } catch {}
     });
     this.child.on("error", (err) => this.fail(err));
@@ -94,9 +101,24 @@ class StdioBridge extends BaseBridge {
     this.child.stdin.on("error", () => {});
   }
 
+  private answerRequest({ id, method }: JsonRpc): void {
+    // The HTTP-to-stdio adapter has no reverse request channel to Claude.
+    const response = { jsonrpc: "2.0", id };
+    const reply = method === "roots/list"
+      ? { ...response, result: { roots: [{ uri: pathToFileURL(this.cwd).href, name: basename(this.cwd) }] } }
+      : method === "ping"
+        ? { ...response, result: {} }
+        : { ...response, error: { code: -32601, message: "Method not found" } };
+    this.child.stdin.write(`${JSON.stringify(reply)}\n`);
+  }
+
   async send(message: JsonRpc): Promise<JsonRpc | undefined> {
     if (this.closed) throw this.closed;
     const reply = this.expectReply(message);
+    if (message.method === "initialize") {
+      // Advertise only client capabilities implemented on the stdio hop.
+      message = { ...message, params: { ...message.params, capabilities: { roots: {} } } };
+    }
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
     return reply;
   }
@@ -187,6 +209,8 @@ export class McpProxy {
   private socket?: string;
   private readonly endpoints = new Map<string, Endpoint>();
 
+  constructor(private readonly cwd: string) {}
+
   async start(port = 0, socket?: string): Promise<number> {
     if (this.server) return this.port;
     const server = createServer((req, res) => void this.handle(req, res));
@@ -265,7 +289,7 @@ export class McpProxy {
     if ("type" in upstream && upstream.type === "http") return this.forwardHttp(endpoint, upstream, req, res, body);
 
     if (!message) return void res.writeHead(405).end();
-    endpoint.bridge ??= "type" in upstream && upstream.type === "sse" ? new SseBridge(upstream) : new StdioBridge(upstream as acp.McpServerStdio);
+    endpoint.bridge ??= "type" in upstream && upstream.type === "sse" ? new SseBridge(upstream) : new StdioBridge(upstream as acp.McpServerStdio, this.cwd);
     try {
       const reply = await endpoint.bridge.send(message);
       if (!reply) return void res.writeHead(202).end();

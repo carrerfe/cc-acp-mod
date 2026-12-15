@@ -1,5 +1,6 @@
 import { createServer, type Server } from "node:http";
-import { fileURLToPath } from "node:url";
+import { basename, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "vitest";
 import type * as acp from "@agentclientprotocol/sdk";
 import { DISCONNECTED_MESSAGE, McpProxy } from "./mcp-proxy.js";
@@ -23,8 +24,8 @@ async function listen(handler: Parameters<typeof createServer>[1]): Promise<stri
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 }
 
-async function startProxy(sessionId: string, names: string[]) {
-  const proxy = new McpProxy();
+async function startProxy(sessionId: string, names: string[], cwd = process.cwd()) {
+  const proxy = new McpProxy(cwd);
   proxies.push(proxy);
   await proxy.start();
   return { proxy, config: proxy.register(sessionId, names) };
@@ -96,6 +97,28 @@ test("legacy stdio without env initializes, lists and calls; detach reaps it bef
     catch (err) { return (err as NodeJS.ErrnoException).code === "ESRCH"; }
   }).toBe(true);
   expect(await connect()).not.toBe(first);
+});
+
+test("stdio answers reverse requests without consuming the tool call's matching ID", async () => {
+  const cwd = join(process.cwd(), "workspace #1");
+  const { proxy, config } = await startProxy("s1", ["local"], cwd);
+  proxy.setClient("s1", [{
+    name: "local", command: process.execPath, env: [],
+    args: [fileURLToPath(new URL("./testing/echo-mcp-stdio.mjs", import.meta.url))],
+  }]);
+  const url = config.local!.url;
+  await rpc(url, "initialize", 1, {
+    protocolVersion: "2025-03-26", capabilities: { sampling: {}, elicitation: {} }, clientInfo: { name: "test", version: "1" },
+  });
+  const { body } = await rpc(url, "tools/call", 2, { name: "reverse", arguments: {} });
+  expect(body.result).toEqual({
+    capabilities: { roots: {} },
+    responses: [
+      { jsonrpc: "2.0", id: 2, result: { roots: [{ uri: pathToFileURL(cwd).href, name: basename(cwd) }] } },
+      { jsonrpc: "2.0", id: "ping", result: {} },
+      { jsonrpc: "2.0", id: "unknown", error: { code: -32601, message: "Method not found" } },
+    ],
+  });
 });
 
 test("legacy SSE server is bridged", async () => {

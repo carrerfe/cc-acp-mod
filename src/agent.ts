@@ -273,7 +273,7 @@ export class CcAcpAgent {
     const pendingCommands = new Map<string, SlashCommand[]>();
     if (this.starting.has(sessionId)) throw new Error("Session launch already in progress");
     this.starting.add(sessionId);
-    const mcpProxy = new McpProxy();
+    const mcpProxy = new McpProxy(cwd);
     const host = await this.launch({
       sessionId,
       cwd,
