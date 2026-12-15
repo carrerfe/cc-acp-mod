@@ -1,6 +1,6 @@
 {
   "name": "@carrerfe/cc-acp",
-  "version": "0.3.0-carrerfe.4",
+  "version": "0.3.0-carrerfe.5",
   "description": "ACP agent for Claude Code that drives an interactive session in tmux",
   "license": "MIT",
   "repository": {
