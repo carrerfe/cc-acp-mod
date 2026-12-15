@@ -868,7 +868,7 @@ export class CcAcpAgent {
       const entries = started && !event.isError && !event.parentToolUseId ? session?.taskPlan.apply(started.tool, started.input, event.result) : undefined;
       if (entries) await this.client.sessionUpdate({ sessionId, update: { sessionUpdate: "plan", entries } });
     } else if (event.type === "turn_started" && session) {
-      if (event.source === "native" || !session.current) {
+      if (event.source === "native" || (event.source === "prompt" && !session.current)) {
         session.nativeTurnId = event.turnId;
         await this.client.sessionUpdate({
           sessionId,
