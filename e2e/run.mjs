@@ -150,6 +150,50 @@ async function checkMcpReclaim() {
   }
 }
 
+async function checkCancel(client, sessionId) {
+  client.updates.length = 0;
+  const turn = client.request("session/prompt", { sessionId, prompt: say(
+    "Without using any tools, write a numbered list of 150 distinct fruits, one per line, with a one-sentence description each.",
+  ) }, TURN_TIMEOUT_MS);
+  const deadline = Date.now() + 90_000;
+  while (client.updates.filter((u) => u.sessionUpdate === "agent_message_chunk").length < 5 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  const t = Date.now();
+  client.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }) + "\n");
+  const r = await turn;
+  const ms = Date.now() - t;
+  assert(r.stopReason === "cancelled", `stopReason ${r.stopReason}`);
+  // the portal's terminal backend stops the host when a cancel takes over 3 s
+  assert(ms < 3_000, `cancel took ${ms} ms to settle`);
+  assert(r._meta?.cliHostNeedsRestart !== true, "cancel asked for a host restart");
+  const next = await client.request("session/prompt", { sessionId, prompt: say("Reply with exactly the word PONG.") }, TURN_TIMEOUT_MS);
+  assert(next.stopReason === "end_turn", `follow-up stopReason ${next.stopReason}`);
+}
+
+if (process.argv.includes("--cancel-only")) {
+  // 167: subscription route only; one cut-short turn and one tiny turn
+  const run = promisify(execFile);
+  const auth = JSON.parse((await run("claude", ["auth", "status", "--json"])).stdout);
+  assert(auth.loggedIn && auth.apiProvider === "firstParty" && auth.subscriptionType && !auth.apiKeySource, "subscription route not verified");
+  const cwd = await mkdtemp(join(tmpdir(), "cc-acp-cancel-"));
+  await mkdir(join(cwd, ".claude"));
+  await writeFile(join(cwd, ".claude/settings.json"), JSON.stringify({
+    permissions: { defaultMode: "default", disableBypassPermissionsMode: "disable" },
+  }));
+  const client = new AdapterClient();
+  let sessionId;
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    sessionId = (await client.request("session/new", { cwd, mcpServers: [] }, 120_000)).sessionId;
+    await step("167 cancel settles within 3 s and the host takes the next prompt", () => checkCancel(client, sessionId));
+    await client.request("session/close", { sessionId }).catch(() => {});
+    sessionId = undefined;
+  } finally {
+    await client.stop();
+    if (sessionId) await run("tmux", ["-L", "cc-acp", "kill-session", "-t", `cc-acp-${sessionId}`]).catch(() => {});
+  }
+  process.exit(results.every((r) => r.ok) ? 0 : 1);
+}
+
 if (process.argv.includes("--mcp-reclaim-only")) {
   await checkMcpReclaim();
   process.exit(0);
