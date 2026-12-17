@@ -374,7 +374,10 @@ function runCommand(
     pendingCommand?.(undefined, 'aborted')
     for (const resolve of pendingQuestions.values()) resolve(null)
     pendingQuestions.clear()
-    void $.turn.abort().catch(() => {})
+    // 167: Claude Code's turn.abort takes the running turn's id; without it the
+    // call rejects, the turn runs on, and the adapter's cancel watchdog stops
+    // the whole host after its grace period.
+    if (activeTurnId !== undefined) void $.turn.abort({ turnId: activeTurnId }).catch(() => {})
   } else if (command.type === 'set_model' && command.id !== undefined) {
     void setModel($, command.id)
   } else if ((command.type === 'set_effort' || command.type === 'set_fast') && command.value !== undefined) {
