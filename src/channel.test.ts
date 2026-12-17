@@ -198,3 +198,41 @@ test("waitForIdle gives up after the timeout while a turn stays in flight", asyn
   await call("POST", "/hello", { protocolVersion: 0, sessionId: "s", modVersion: "old", busy: true });
   await expect(channel.waitForIdle(30)).resolves.toBe(false);
 });
+
+test("168 a permission hook that goes away reports permission_closed", async () => {
+  await channel.close();
+  channel = new SessionChannel(channel.path, 100, "s", true);
+  await channel.listen();
+  await call("POST", "/hello", { protocolVersion: 1, sessionId: "s", modVersion: "0.1.0" });
+  const seen: ModEvent[] = [];
+  let asked!: () => void;
+  const askedP = new Promise<void>((r) => (asked = r));
+  channel.onEvent = (event) => {
+    seen.push(event);
+    if (event.type === "permission_request") asked();
+  };
+  const req = request({ socketPath: channel.path, method: "POST", path: "/hook/permission" });
+  req.on("error", () => {});
+  req.end(JSON.stringify({ session_id: "s", hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: {} }));
+  await askedP;
+  req.destroy();
+  for (let i = 0; i < 50 && !seen.some((e) => e.type === "permission_closed"); i++) await new Promise((r) => setTimeout(r, 10));
+  const id = (seen[0] as Extract<ModEvent, { type: "permission_request" }>).requestId;
+  expect(seen).toContainEqual({ type: "permission_closed", requestId: id });
+});
+
+test("168 an answered permission hook does not report permission_closed", async () => {
+  await channel.close();
+  channel = new SessionChannel(channel.path, 100, "s", true);
+  await channel.listen();
+  await call("POST", "/hello", { protocolVersion: 1, sessionId: "s", modVersion: "0.1.0" });
+  const seen: ModEvent[] = [];
+  channel.onEvent = (event) => {
+    seen.push(event);
+    if (event.type === "permission_request") channel.answerPermission(event.requestId, "allow_once");
+  };
+  const result = await call("POST", "/hook/permission",
+    { session_id: "s", hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: {} });
+  expect(JSON.parse(result.body)).toEqual({ decision: "allow_once" });
+  expect(seen.some((e) => e.type === "permission_closed")).toBe(false);
+});

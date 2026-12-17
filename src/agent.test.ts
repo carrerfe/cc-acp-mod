@@ -1330,3 +1330,65 @@ test("105: background keys are Ctrl+B, the chord only in Claude Code's KB cohesi
   expect(backgroundKeys({})).toEqual({ bytes: Buffer.from([2]), tmux: ["C-b"] });
   expect(backgroundKeys({ CLAUDE_CODE_KB_COHESION_FIXES: "1" })).toEqual({ bytes: Buffer.from([0x18, 2]), tmux: ["C-x", "C-b"] });
 });
+
+describe("168 permission withdrawal", () => {
+  function permHarness(answerWith?: () => Promise<acp.RequestPermissionResponse>) {
+    const signals: AbortSignal[] = [];
+    const answers: [string, string][] = [];
+    let emit!: (e: ModEvent) => void;
+    const launch: HostLauncher = async ({ sessionId, onEvent }) => {
+      const host = hostModes();
+      emit = (e) => onEvent(e, host.mode);
+      return { sessionId, ...host, channel: { send: () => {}, close: async () => {},
+        answerPermission: (id, d) => { answers.push([id, d]); } } };
+    };
+    const agent = new CcAcpAgent({
+      sessionUpdate: async () => {},
+      requestPermission: async (_p, o) => {
+        signals.push(o!.cancellationSignal!);
+        return answerWith ? answerWith() : new Promise(() => {});
+      },
+    }, "0", launch);
+    return { agent, signals, answers, emit: (e: ModEvent) => emit(e) };
+  }
+
+  test("a hook that gave up withdraws the Client's request", async () => {
+    const h = permHarness();
+    await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    h.emit({ type: "permission_request", requestId: "hook:1", tool: "Bash", input: {} });
+    await tick();
+    expect(h.signals).toHaveLength(1);
+    expect(h.signals[0]!.aborted).toBe(false);
+    h.emit({ type: "permission_closed", requestId: "hook:1" });
+    await tick();
+    expect(h.signals[0]!.aborted).toBe(true);
+    expect(h.answers).toEqual([["hook:1", "reject"]]);
+  });
+
+  test("cancelling the turn withdraws its open request", async () => {
+    const h = permHarness();
+    const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    void h.agent.prompt(promptOf(sessionId, "a"));
+    await tick();
+    h.emit({ type: "turn_started", turnId: "t1", source: "prompt" });
+    h.emit({ type: "permission_request", requestId: "p1", tool: "Bash", input: {} });
+    await tick();
+    await h.agent.cancel({ sessionId });
+    await tick();
+    expect(h.signals[0]!.aborted).toBe(true);
+  });
+
+  test("a Client answer is not withdrawn, and a late duplicate answer is ignored", async () => {
+    const h = permHarness(async () => ({ outcome: { outcome: "selected", optionId: "allow-once" } }));
+    await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    h.emit({ type: "permission_request", requestId: "p2", tool: "Bash", input: {} });
+    await tick();
+    expect(h.signals[0]!.aborted).toBe(false);
+    expect(h.answers).toEqual([["p2", "allow_once"]]);
+    h.emit({ type: "permission_closed", requestId: "p2" });
+    h.emit({ type: "permission_request", requestId: "p2", tool: "Bash", input: {} });
+    await tick();
+    expect(h.answers).toEqual([["p2", "allow_once"]]);
+    expect(h.signals).toHaveLength(1);
+  });
+});

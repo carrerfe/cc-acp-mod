@@ -61,6 +61,11 @@ export type ModEvent =
       toolUseId?: string;
       suggestions?: unknown[];
     }
-  | { type: "mode"; mode: string };
+  | { type: "mode"; mode: string }
+  /**
+   * 168: Claude Code's permission hook gave up (its 275 s window ran out or the
+   * hook process went away); the request can no longer be answered.
+   */
+  | { type: "permission_closed"; requestId: string };
 
 export const POLL_WINDOW_MS = 20_000;

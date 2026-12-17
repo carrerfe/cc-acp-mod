@@ -14,7 +14,7 @@ export function serveAgent(stream: acp.Stream, version: string, launch: HostLaun
         {
           sessionUpdate: (p) => c.client.notify(CLIENT_METHODS.session_update, p),
           createElicitation: (p) => c.client.request(CLIENT_METHODS.elicitation_create, p),
-          requestPermission: (p) => c.client.request(CLIENT_METHODS.session_request_permission, p),
+          requestPermission: (p, o) => c.client.request(CLIENT_METHODS.session_request_permission, p, o),
         },
         version,
         launch,
