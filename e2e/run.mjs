@@ -150,6 +150,50 @@ async function checkMcpReclaim() {
   }
 }
 
+async function checkSteering(client, sessionId, initial) {
+  assert(initial._meta?.steering?.supported === true, "session advertises no steering: CLI chats would fall back to queue-only");
+  const idle = await client.request("_session/steering", { sessionId, prompt: say("idle"), _meta: { steering: { idleBehavior: "promptRequired" } } });
+  assert(idle.outcome === "promptRequired", `idle steer outcome ${JSON.stringify(idle)}`);
+  client.updates.length = 0;
+  const turn = client.request("session/prompt", { sessionId, prompt: say(
+    "Use the Bash tool to run exactly `sleep 15; echo slept-ok`. After it finishes, reply with one short line: the command output followed by any extra words I asked you to include. No other tools.",
+  ) }, TURN_TIMEOUT_MS);
+  const deadline = Date.now() + 90_000;
+  while (!client.updates.some((u) => u.sessionUpdate === "tool_call") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  const steered = await client.request("_session/steering", { sessionId, prompt: say("Please also include the word KUMQUAT in your reply.") }, 15_000);
+  assert(steered.outcome === "injected", `mid-tool steer outcome ${JSON.stringify(steered)}`);
+  const r = await turn;
+  assert(r.stopReason === "end_turn", `stopReason ${r.stopReason}`);
+  assert(client.updates.some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"), "steer interrupted the tool");
+  assert(/KUMQUAT/i.test(client.agentText()), `steer not read: "${client.agentText()}"`);
+}
+
+if (process.argv.includes("--steering-only")) {
+  // 166: subscription route only; one short turn
+  const run = promisify(execFile);
+  const auth = JSON.parse((await run("claude", ["auth", "status", "--json"])).stdout);
+  assert(auth.loggedIn && auth.apiProvider === "firstParty" && auth.subscriptionType && !auth.apiKeySource, "subscription route not verified");
+  const cwd = await mkdtemp(join(tmpdir(), "cc-acp-steer-"));
+  await mkdir(join(cwd, ".claude"));
+  await writeFile(join(cwd, ".claude/settings.json"), JSON.stringify({
+    permissions: { defaultMode: "default", disableBypassPermissionsMode: "disable" },
+  }));
+  const client = new AdapterClient();
+  let sessionId;
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const initial = await client.request("session/new", { cwd, mcpServers: [] }, 120_000);
+    sessionId = initial.sessionId;
+    await step("166 steering: advertised, idle promptRequired, mid-tool steer reaches the turn", () => checkSteering(client, sessionId, initial));
+    await client.request("session/close", { sessionId }).catch(() => {});
+    sessionId = undefined;
+  } finally {
+    await client.stop();
+    if (sessionId) await run("tmux", ["-L", "cc-acp", "kill-session", "-t", `cc-acp-${sessionId}`]).catch(() => {});
+  }
+  process.exit(results.every((r) => r.ok) ? 0 : 1);
+}
+
 if (process.argv.includes("--mcp-reclaim-only")) {
   await checkMcpReclaim();
   process.exit(0);
@@ -196,23 +240,7 @@ await step("prompt: tool call", async () => {
   assert(client.agentText().includes("e2e-bash-ok"), "tool output not reported");
 });
 
-await step("166 steering: advertised, idle promptRequired, mid-tool steer reaches the turn", async () => {
-  assert(initial._meta?.steering?.supported === true, "session advertises no steering: CLI chats would fall back to queue-only");
-  const idle = await client.request("_session/steering", { sessionId, prompt: say("idle"), _meta: { steering: { idleBehavior: "promptRequired" } } });
-  assert(idle.outcome === "promptRequired", `idle steer outcome ${JSON.stringify(idle)}`);
-  client.updates.length = 0;
-  const turn = client.request("session/prompt", { sessionId, prompt: say(
-    "Use the Bash tool to run exactly `sleep 15; echo slept-ok`. After it finishes, reply with one short line: the command output followed by any extra words I asked you to include. No other tools.",
-  ) }, TURN_TIMEOUT_MS);
-  const deadline = Date.now() + 90_000;
-  while (!client.updates.some((u) => u.sessionUpdate === "tool_call") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
-  const steered = await client.request("_session/steering", { sessionId, prompt: say("Please also include the word KUMQUAT in your reply.") }, 15_000);
-  assert(steered.outcome === "injected", `mid-tool steer outcome ${JSON.stringify(steered)}`);
-  const r = await turn;
-  assert(r.stopReason === "end_turn", `stopReason ${r.stopReason}`);
-  assert(client.updates.some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"), "steer interrupted the tool");
-  assert(/KUMQUAT/i.test(client.agentText()), `steer not read: "${client.agentText()}"`);
-});
+await step("166 steering: advertised, idle promptRequired, mid-tool steer reaches the turn", () => checkSteering(client, sessionId, initial));
 
 await step("permission request in default mode", async () => {
   await client.request("session/set_mode", { sessionId, modeId: "default" });
