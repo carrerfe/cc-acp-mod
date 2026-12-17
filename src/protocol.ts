@@ -14,7 +14,8 @@ export interface Hello {
 export type Command =
   | { type: "prompt"; text: string }
   | { type: "cancel" }
-  | { type: "steer"; text: string }
+  /** 166: `id` correlates the Mod's `steer_result`. */
+  | { type: "steer"; text: string; id?: string }
   | { type: "set_model"; id: string }
   | { type: "set_effort"; value: string }
   | { type: "set_fast"; value: string }
@@ -41,6 +42,12 @@ export type ModEvent =
   | { type: "model_changed"; id: string }
   /** Outcome of a `set_model` command: the model after `/model <id>` ran, and the command's output. */
   | { type: "model_set_result"; id: string; model?: string; text?: string; failed?: boolean }
+  /**
+   * 166: outcome of a `steer` command. `injected`: Claude Code accepted the
+   * text into the running turn; `promptRequired`: no turn was running, nothing
+   * was submitted; `failed`: Claude Code refused it.
+   */
+  | { type: "steer_result"; id: string; outcome: "injected" | "promptRequired" | "failed"; reason?: string }
   | { type: "config_changed"; option: "effort" | "fast"; value: string }
   | { type: "usage"; inputTokens: number; outputTokens: number; cachedReadTokens?: number; cachedWriteTokens?: number; contextUsed: number; contextSize: number }
   | { type: "title"; title: string }

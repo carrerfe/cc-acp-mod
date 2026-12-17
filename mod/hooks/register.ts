@@ -12,6 +12,10 @@ const TMUX_SOCKET = 'cc-acp'
 const COMMAND_TURN_WAIT_MS = 2_000
 const PANEL_WAIT_MS = 3_000
 const BACKGROUND_POLL_MS = 2_000
+// 166: first Claude Code release verified to take `$.prompt.submit({ wait: false })` into the running turn
+const MIN_STEER_VERSION = [2, 1, 333]
+// 166: a steer not refused within this window counts as accepted (see steer())
+const STEER_ACCEPT_MS = 300
 const LIVE_AGENT_STATUSES = new Set(['pending', 'running', 'waiting'])
 
 type Event =
@@ -23,6 +27,7 @@ type Event =
   | { type: 'background_agents'; count: number }
   | { type: 'model_changed'; id: string }
   | { type: 'model_set_result'; id: string; model?: string; text?: string; failed?: boolean }
+  | { type: 'steer_result'; id: string; outcome: 'injected' | 'promptRequired' | 'failed'; reason?: string }
   | { type: 'config_changed'; option: 'effort' | 'fast'; value: string }
   | { type: 'usage'; inputTokens: number; outputTokens: number; cachedReadTokens?: number; cachedWriteTokens?: number; contextUsed: number; contextSize: number }
   | { type: 'title'; title: string }
@@ -361,7 +366,7 @@ function runCommand(
   if (command.type === 'prompt' && command.text !== undefined) {
     void submitPrompt($, command.text)
   } else if (command.type === 'steer' && command.text !== undefined) {
-    void $.prompt.steer({ text: command.text }).catch(() => {})
+    steer($, command.text, command.id)
   } else if (command.type === 'question_answer' && command.requestId !== undefined) {
     pendingQuestions.get(command.requestId)?.(command.answers ?? null)
     pendingQuestions.delete(command.requestId)
@@ -394,13 +399,46 @@ async function pollOnce($: any, epoch: number): Promise<void> {
   }
 }
 
+// 166: Claude Code has no `$.prompt.steer`; a prompt submitted with
+// `wait: false` enters the running turn at its next step, after the tool calls
+// under way, without interrupting them.
 async function steeringSupported($: any): Promise<boolean> {
   try {
-    await $.prompt.steer({ text: '' })
-  } catch (err) {
-    return !/not a function|undefined/i.test(String(err))
+    const { version } = await $.session.version()
+    const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(String(version))
+    if (!parts) return false
+    const have = parts.slice(1, 4).map(Number)
+    const i = have.findIndex((n, k) => n !== MIN_STEER_VERSION[k])
+    return i < 0 || have[i]! > MIN_STEER_VERSION[i]!
+  } catch {
+    return false
   }
-  return true
+}
+
+function steer($: any, text: string, id: string | undefined) {
+  let answered = false
+  const reply = (outcome: 'injected' | 'promptRequired' | 'failed', reason?: string) => {
+    if (answered) return
+    answered = true
+    if (id !== undefined) emit($, { type: 'steer_result', id, outcome, ...(reason !== undefined ? { reason } : {}) })
+  }
+  if (!turnActive) {
+    reply('promptRequired', 'noRunningTurn')
+    return
+  }
+  // The call resolves only when the text enters the turn, at its next step
+  // after the tool calls under way (seconds or minutes later); the engine
+  // reports no earlier acceptance. Like OpenCode's `injected`, a steer not
+  // refused within STEER_ACCEPT_MS counts as accepted: the engine owns it then
+  // and reads it at the next step, or as the next turn if this one just ended.
+  $.clock.after(STEER_ACCEPT_MS, () => reply('injected'))
+  void $.prompt.submit({ text, asUser: true, wait: false }).then(
+    (result: { drop?: unknown } | undefined) => {
+      if (result?.drop !== undefined) reply('failed', String(result.drop))
+      else reply('injected')
+    },
+    (error: unknown) => reply('failed', error instanceof Error ? error.message : String(error)),
+  )
 }
 
 async function connect($: any): Promise<void> {

@@ -309,26 +309,95 @@ test("TaskCreate and TaskUpdate produce plan updates", async () => {
   ]);
 });
 
-function steeringHarness(steering: boolean) {
+function steeringHarness(steering: boolean, reply?: (c: Extract<Command, { type: "steer" }>) => ModEvent | undefined) {
   const sent: Command[] = [];
-  const launch: HostLauncher = async ({ sessionId }) => ({
-    sessionId,
-    steering,
-    ...hostModes(),
-    channel: { send: (c) => void sent.push(c), close: async () => {} },
-  });
+  let emit: ((e: ModEvent) => void) | undefined;
+  const launch: HostLauncher = async ({ sessionId, onEvent }) => {
+    const h = hostModes();
+    emit = (e) => onEvent(e, h.mode);
+    return {
+      sessionId,
+      steering,
+      ...h,
+      channel: {
+        send: (c) => {
+          sent.push(c);
+          if (c.type === "steer" && reply) {
+            const r = reply(c);
+            if (r) queueMicrotask(() => emit!(r));
+          }
+        },
+        close: async () => {},
+      },
+    };
+  };
   return { agent: new CcAcpAgent({ sessionUpdate: async () => {} }, "0", launch), sent };
 }
 
-test("steering supported: advertised in _meta and delivered into the running turn", async () => {
-  const h = steeringHarness(true);
+const injected = (c: Extract<Command, { type: "steer" }>): ModEvent => ({ type: "steer_result", id: c.id!, outcome: "injected" });
+
+test("steering supported: advertised in _meta and confirmed injected into the running turn", async () => {
+  const h = steeringHarness(true, injected);
   try {
     const res = await h.agent.newSession({ cwd: "/", mcpServers: [] });
     expect(res._meta).toEqual({ steering: { supported: true } });
     void h.agent.prompt(promptOf(res.sessionId, "a"));
-    await h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "go left" }] });
-    expect(h.sent).toEqual([{ type: "prompt", text: "a" }, { type: "steer", text: "go left" }]);
+    await tick();
+    expect(await h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "go left" }] }))
+      .toEqual({ outcome: "injected" });
+    expect(h.sent).toEqual([{ type: "prompt", text: "a" }, { type: "steer", text: "go left", id: expect.any(String) }]);
   } finally {
+    await h.agent.close();
+  }
+});
+
+test("steering an idle session returns promptRequired without sending anything", async () => {
+  const h = steeringHarness(true, injected);
+  const res = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  expect(await h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "x" }] }))
+    .toEqual({ outcome: "promptRequired", reason: "noRunningTurn" });
+  expect(h.sent).toEqual([]);
+});
+
+test("a turn that ended before the Mod submitted reports promptRequired", async () => {
+  const h = steeringHarness(true, (c) => ({ type: "steer_result", id: c.id!, outcome: "promptRequired", reason: "noRunningTurn" }));
+  try {
+    const res = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    void h.agent.prompt(promptOf(res.sessionId, "a"));
+    await tick();
+    expect(await h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "late" }] }))
+      .toEqual({ outcome: "promptRequired", reason: "noRunningTurn" });
+  } finally {
+    await h.agent.close();
+  }
+});
+
+test("a steer Claude Code refuses fails with its reason", async () => {
+  const h = steeringHarness(true, (c) => ({ type: "steer_result", id: c.id!, outcome: "failed", reason: "dropped" }));
+  try {
+    const res = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    void h.agent.prompt(promptOf(res.sessionId, "a"));
+    await tick();
+    await expect(h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "x" }] }))
+      .rejects.toThrow(/refused the steering message: dropped/);
+  } finally {
+    await h.agent.close();
+  }
+});
+
+test("an unconfirmed steer times out instead of claiming injection", async () => {
+  vi.useFakeTimers();
+  const h = steeringHarness(true);
+  try {
+    const res = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+    void h.agent.prompt(promptOf(res.sessionId, "a"));
+    await vi.advanceTimersByTimeAsync(0);
+    const steered = h.agent.steer({ sessionId: res.sessionId, prompt: [{ type: "text", text: "x" }] });
+    const check = expect(steered).rejects.toThrow(/did not confirm/);
+    await vi.advanceTimersByTimeAsync(8_000);
+    await check;
+  } finally {
+    vi.useRealTimers();
     await h.agent.close();
   }
 });

@@ -84,6 +84,8 @@ interface Session {
   effort: string;
   fast: string;
   configWaiters: Map<string, () => void>;
+  /** 166: pending `steer` commands, keyed by id. */
+  steerResults: Map<string, (result: Extract<ModEvent, { type: "steer_result" }>) => void>;
   attachments: SessionAttachments;
   commands?: SlashCommand[];
   pendingPermissions: Map<string, PendingPermission>;
@@ -101,6 +103,8 @@ export const FAST_CONFIG_ID = "fast";
 const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const FAST_VALUES = ["off", "on"];
 const SET_CONFIG_TIMEOUT_MS = 30_000;
+/** 166: below the portal's 10 s `_session/steering` rpc timeout. */
+const STEER_TIMEOUT_MS = 8_000;
 const CANCEL_GRACE_MS = 3_000;
 export const PROMPT_START_TIMEOUT_MS = 30_000;
 export const HOLD_CAP_MS = 10 * 60_000;
@@ -367,6 +371,7 @@ export class CcAcpAgent {
       effort: "high",
       fast: "off",
       configWaiters: new Map(),
+      steerResults: new Map(),
       attachments: new SessionAttachments(sessionId, env),
       pendingPermissions: new Map(),
       answeredPermissions: new Set(),
@@ -518,16 +523,37 @@ export class CcAcpAgent {
     }
   }
 
-  async steer(params: { sessionId: string; prompt: acp.ContentBlock[] }): Promise<Record<string, never>> {
+  /**
+   * `_session/steering` (the OpenCode extension the portal speaks): the reply is
+   * `{ outcome: "injected" }` once Claude Code took the text into the running
+   * turn, or `{ outcome: "promptRequired", reason: "noRunningTurn" }` when no
+   * turn runs, so the client sends a normal prompt instead and nothing is lost.
+   */
+  async steer(params: { sessionId: string; prompt: acp.ContentBlock[] }): Promise<{ outcome: "injected" | "promptRequired"; reason?: string }> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
     if (!session.host.steering) throw acp.RequestError.methodNotFound("_session/steering");
-    if (!session.current) throw new Error("No running turn to steer");
+    if (!session.current) return { outcome: "promptRequired", reason: "noRunningTurn" };
     const converted = promptText(params.prompt, session.attachments);
     const text = typeof converted === "string" ? converted : await converted;
-    session.host.channel.send({ type: "steer", text });
-    return {};
+    const id = randomUUID();
+    let timer: NodeJS.Timeout | undefined;
+    const result = new Promise<Extract<ModEvent, { type: "steer_result" }>>((resolve, reject) => {
+      session.steerResults.set(id, resolve);
+      timer = setTimeout(() => reject(new Error("Claude Code did not confirm the steering message")), STEER_TIMEOUT_MS);
+    });
+    try {
+      session.host.channel.send({ type: "steer", text, id });
+      const r = await result;
+      if (r.outcome === "injected") return { outcome: "injected" };
+      if (r.outcome === "promptRequired") return { outcome: "promptRequired", reason: r.reason ?? "noRunningTurn" };
+      throw new acp.RequestError(-32603, `Claude Code refused the steering message${r.reason ? `: ${r.reason}` : ""}`);
+    } finally {
+      clearTimeout(timer);
+      session.steerResults.delete(id);
+    }
   }
+
 
   async setSessionMode(params: acp.SetSessionModeRequest): Promise<acp.SetSessionModeResponse> {
     const session = this.sessions.get(params.sessionId);
@@ -834,6 +860,8 @@ export class CcAcpAgent {
       });
     } else if (event.type === "model_set_result" && session) {
       session.modelResults.get(event.id)?.({ model: event.model, text: event.text, failed: event.failed });
+    } else if (event.type === "steer_result" && session) {
+      session.steerResults.get(event.id)?.(event);
     } else if (event.type === "config_changed" && session) {
       session[event.option] = event.value;
       session.configWaiters.get(`${event.option}:${event.value}`)?.();
