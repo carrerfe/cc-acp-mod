@@ -262,7 +262,11 @@ export class SessionChannel {
           ...(Array.isArray(event.permission_suggestions) ? { suggestions: event.permission_suggestions } : {}),
         });
         try {
-          return reply(res, 200, { decision: await decision ?? "reject" });
+          const decided = await decision;
+          // 168: no answer in time, or the hook went away: Claude Code denies
+          // it, so the Client's open request must be withdrawn too
+          if (decided == null) this.onEvent({ type: "permission_closed", requestId });
+          return reply(res, 200, { decision: decided ?? "reject" });
         } finally {
           clearTimeout(this.answerWaiters.get(requestId)?.timer);
           this.answerWaiters.delete(requestId);

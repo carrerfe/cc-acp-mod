@@ -18,7 +18,10 @@ import type { ModEvent, PermissionDecision, SlashCommand, TurnReason } from "./p
 export interface UpdateSink {
   sessionUpdate(params: acp.SessionNotification): Promise<void>;
   createElicitation?(params: acp.CreateElicitationRequest): Promise<acp.CreateElicitationResponse>;
-  requestPermission?(params: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse>;
+  requestPermission?(
+    params: acp.RequestPermissionRequest,
+    options?: { cancellationSignal?: AbortSignal },
+  ): Promise<acp.RequestPermissionResponse>;
 }
 
 export type HostLauncher = (opts: {
@@ -786,15 +789,21 @@ export class CcAcpAgent {
   ): Promise<void> {
     if (session.pendingPermissions.has(event.requestId) || session.answeredPermissions.has(event.requestId)) return;
     let answered = false;
-    const answer = (decision: PermissionDecision) => {
+    // 168: aborting sends $/cancel_request, so a Client never keeps showing a
+    // request this adapter has already settled (turn cancelled or ended, host
+    // stopped, hook timed out); a late Client answer is then ignored
+    const withdraw = new AbortController();
+    const answer = (decision: PermissionDecision, fromClient = false) => {
       if (answered) return;
       answered = true;
       session.pendingPermissions.delete(event.requestId);
       session.answeredPermissions.add(event.requestId);
       session.host.channel.answerPermission?.(event.requestId, decision);
+      if (!fromClient) withdraw.abort();
     };
     const ask = async () => {
       if (!this.client.requestPermission) return answer("reject");
+      if (answered) return;
       const toolCallId = event.toolUseId ?? event.requestId;
       try {
         const res = await this.client.requestPermission({
@@ -805,9 +814,9 @@ export class CcAcpAgent {
             { optionId: "allow-with-updates", name: "Always allow", kind: "allow_always" },
             { optionId: "reject", name: "Reject", kind: "reject_once" },
           ],
-        });
+        }, { cancellationSignal: withdraw.signal });
         const optionId = res.outcome.outcome === "selected" ? res.outcome.optionId : undefined;
-        answer(optionId === "allow-once" ? "allow_once" : optionId === "allow-with-updates" ? "allow_with_updates" : "reject");
+        answer(optionId === "allow-once" ? "allow_once" : optionId === "allow-with-updates" ? "allow_with_updates" : "reject", true);
       } catch {
       }
     };
@@ -866,6 +875,8 @@ export class CcAcpAgent {
       });
     } else if (event.type === "model_set_result" && session) {
       session.modelResults.get(event.id)?.({ model: event.model, text: event.text, failed: event.failed });
+    } else if (event.type === "permission_closed" && session) {
+      session.pendingPermissions.get(event.requestId)?.reject();
     } else if (event.type === "steer_result" && session) {
       session.steerResults.get(event.id)?.(event);
     } else if (event.type === "config_changed" && session) {
