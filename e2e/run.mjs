@@ -181,7 +181,10 @@ if (process.argv.includes("--steering-only")) {
   const client = new AdapterClient();
   let sessionId;
   try {
-    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    await step("166 initialize advertises steering (the portal reads it there)", async () => {
+      assert(init._meta?.steering?.supported === true, `initialize _meta ${JSON.stringify(init._meta)}`);
+    });
     const initial = await client.request("session/new", { cwd, mcpServers: [] }, 120_000);
     sessionId = initial.sessionId;
     await step("166 steering: advertised, idle promptRequired, mid-tool steer reaches the turn", () => checkSteering(client, sessionId, initial));

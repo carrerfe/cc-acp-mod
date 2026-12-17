@@ -8,6 +8,23 @@ export function compareVersions(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true });
 }
 
+/**
+ * 166: the first Claude Code verified to take a Mod prompt submitted with
+ * `wait: false` into the running turn; the Mod applies the same floor.
+ */
+export const MIN_STEERING_CLAUDE_VERSION = "2.1.333";
+
+/** Whether the installed Claude Code can be steered mid-turn; false when it can't be run. */
+export async function claudeSteeringAvailable(executable = "claude", env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  try {
+    const { stdout } = await run(executable, ["--version"], { env });
+    const installed = /\d+\.\d+\.\d+/.exec(stdout)?.[0];
+    return installed !== undefined && compareVersions(installed, MIN_STEERING_CLAUDE_VERSION) >= 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function checkClaudeVersion(executable: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   let stdout: string;
   try {

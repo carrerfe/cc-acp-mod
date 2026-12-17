@@ -4,6 +4,7 @@ import { claudeLoggedIn, terminalAuthMethods } from "./auth.js";
 import { formAnswers, questionForm } from "./ask-user-question.js";
 import { McpProxy, type HostMcpServer } from "./mcp-proxy.js";
 import { launchHostSession, switchModel, MODE_PROBE_COMMAND, type HostSession, type ModeTracker } from "./host-session.js";
+import { claudeSteeringAvailable } from "./launch.js";
 import { MODEL_CONFIG_ID, buildModelList, initialModelId, isModelId, modelSatisfies, resolveModelId, type ModelInfo } from "./models.js";
 import { switchMode, toAcpModeState } from "./modes.js";
 import { SessionAttachments, promptText } from "./prompt-content.js";
@@ -239,6 +240,8 @@ export class CcAcpAgent {
     private readonly launch: HostLauncher = launchHostSession,
     private readonly loggedIn: () => Promise<boolean> = claudeLoggedIn,
     private readonly backend?: TerminalBackend,
+    private readonly steeringAvailable: () => Promise<boolean> =
+      () => claudeSteeringAvailable(process.env.CLAUDE_CODE_EXECUTABLE || "claude"),
   ) {}
 
   async initialize(params: acp.InitializeRequest): Promise<acp.InitializeResponse> {
@@ -250,6 +253,9 @@ export class CcAcpAgent {
       protocolVersion: acp.PROTOCOL_VERSION,
       authMethods: authMethods as acp.InitializeResponse["authMethods"],
       agentInfo: { name: "cc-acp", title: "Claude Code (cc-acp)", version: this.version },
+      // 166: the portal reads steering from initialize (OpenCode's placement);
+      // each session's reply still says whether its own host can steer.
+      _meta: { steering: { supported: await this.steeringAvailable() } },
       agentCapabilities: { _meta: { [BACKGROUND_CAPABILITY]: true }, loadSession: true, sessionCapabilities: { fork: {}, list: {}, resume: {}, close: {}, delete: {}, additionalDirectories: {} }, promptCapabilities: { image: true, embeddedContext: true }, mcpCapabilities: { http: true, sse: true } },
     };
   }

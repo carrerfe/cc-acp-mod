@@ -567,6 +567,14 @@ test("title event emits session_info_update", async () => {
   expect(h.updates[0]).toMatchObject({ sessionUpdate: "session_info_update", title: "Fix the bug" });
 });
 
+test("166 initialize advertises steering from the installed Claude Code", async () => {
+  const launch: HostLauncher = async (opts) => ({ sessionId: opts.sessionId, ...hostModes(), channel: { send: () => {}, close: async () => {} } });
+  for (const supported of [true, false]) {
+    const agent = new CcAcpAgent({ sessionUpdate: async () => {} }, "0", launch, async () => true, undefined, async () => supported);
+    expect((await agent.initialize({ protocolVersion: 1 }))._meta).toEqual({ steering: { supported } });
+  }
+});
+
 test("initialize advertises http and sse MCP support", async () => {
   const h = harness();
   const res = await h.agent.initialize({ protocolVersion: 1 });

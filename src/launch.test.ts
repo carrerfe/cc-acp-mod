@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { launchHostSession } from "./host-session.js";
-import { checkClaudeVersion, compareVersions, MIN_CLAUDE_VERSION, trustDirectory } from "./launch.js";
+import { checkClaudeVersion, claudeSteeringAvailable, compareVersions, MIN_CLAUDE_VERSION, trustDirectory } from "./launch.js";
 import { checkTmux } from "./tmux.js";
 import { socketPath } from "./paths.js";
 
@@ -89,4 +89,16 @@ test("launchHostSession times out with a likely-cause error and kills the tmux s
     vi.unstubAllEnvs();
     await Promise.all([bin.dir, claude.dir, work].map((d) => rm(d, { recursive: true, force: true })));
   }
+});
+
+test("166 claudeSteeringAvailable: true from 2.1.333, false below or when claude can't run", async () => {
+  for (const [version, want] of [["2.1.332", false], ["2.1.333", true], ["2.1.400", true], ["2.2.0", true]] as const) {
+    const bin = await fakeBin("claude", `echo "${version} (Claude Code)"`);
+    try {
+      expect(await claudeSteeringAvailable(bin.path)).toBe(want);
+    } finally {
+      await rm(bin.dir, { recursive: true, force: true });
+    }
+  }
+  expect(await claudeSteeringAvailable("/nonexistent/claude")).toBe(false);
 });
