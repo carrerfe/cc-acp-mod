@@ -196,6 +196,24 @@ await step("prompt: tool call", async () => {
   assert(client.agentText().includes("e2e-bash-ok"), "tool output not reported");
 });
 
+await step("166 steering: advertised, idle promptRequired, mid-tool steer reaches the turn", async () => {
+  assert(initial._meta?.steering?.supported === true, "session advertises no steering: CLI chats would fall back to queue-only");
+  const idle = await client.request("_session/steering", { sessionId, prompt: say("idle"), _meta: { steering: { idleBehavior: "promptRequired" } } });
+  assert(idle.outcome === "promptRequired", `idle steer outcome ${JSON.stringify(idle)}`);
+  client.updates.length = 0;
+  const turn = client.request("session/prompt", { sessionId, prompt: say(
+    "Use the Bash tool to run exactly `sleep 15; echo slept-ok`. After it finishes, reply with one short line: the command output followed by any extra words I asked you to include. No other tools.",
+  ) }, TURN_TIMEOUT_MS);
+  const deadline = Date.now() + 90_000;
+  while (!client.updates.some((u) => u.sessionUpdate === "tool_call") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  const steered = await client.request("_session/steering", { sessionId, prompt: say("Please also include the word KUMQUAT in your reply.") }, 15_000);
+  assert(steered.outcome === "injected", `mid-tool steer outcome ${JSON.stringify(steered)}`);
+  const r = await turn;
+  assert(r.stopReason === "end_turn", `stopReason ${r.stopReason}`);
+  assert(client.updates.some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"), "steer interrupted the tool");
+  assert(/KUMQUAT/i.test(client.agentText()), `steer not read: "${client.agentText()}"`);
+});
+
 await step("permission request in default mode", async () => {
   await client.request("session/set_mode", { sessionId, modeId: "default" });
   client.permissions.length = 0;
