@@ -16,7 +16,11 @@ export type Command =
   | { type: "cancel" }
   /** 166: `id` correlates the Mod's `steer_result`. */
   | { type: "steer"; text: string; id?: string }
-  | { type: "set_model"; id: string }
+  /**
+   * 173: `confirmable` says whether the Adapter can confirm `/model`'s
+   * mid-conversation dialog (tmux presses Enter; the external backend cannot).
+   */
+  | { type: "set_model"; id: string; confirmable?: boolean }
   /** 171: report the permission mode without typing anything into the TUI */
   | { type: "probe_mode" }
   | { type: "set_effort"; value: string }

@@ -507,7 +507,12 @@ export class CcAcpAgent {
       });
     });
     try {
-      await switchModel(session.host, id, changed, async () => { await session.host.terminal?.enter(); });
+      const terminal = session.host.terminal;
+      await switchModel(session.host, id, changed, async () => { await terminal?.enter(); }, {
+        confirmable: terminal?.confirmsDialogs !== false,
+        escape: terminal?.escape ? () => terminal.escape!() : undefined,
+        idle: () => session.current === undefined && session.nativeTurnId === undefined,
+      });
     } finally {
       session.modelWaiters.delete(id);
       session.modelResults.delete(id);

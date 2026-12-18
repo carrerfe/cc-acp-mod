@@ -201,15 +201,47 @@ async function reportModel($: any): Promise<void> {
 // Run `/model <id>`, report a change as usual, then tell the Adapter what the
 // CLI ended up on and what `/model` printed, so an id Claude Code refuses
 // fails fast with its own message instead of waiting out the switch timeout.
-async function setModel($: any, id: string): Promise<void> {
+// 173: the `/config` model row switches without `/model`'s mid-conversation
+// confirmation dialog, but takes only its listed values (aliases such as
+// opus, sonnet[1m], default); any other id needs `/model`.
+async function modelRow($: any): Promise<{ options: string[] } | undefined> {
+  try {
+    const row = (await $.config.list()).find((r: any) => r.key === 'model')
+    if (!row || row.isLocked || !Array.isArray(row.options)) return undefined
+    return { options: row.options.filter((o: unknown) => typeof o === 'string') }
+  } catch {
+    return undefined
+  }
+}
+
+async function setModel($: any, id: string, confirmable: boolean): Promise<void> {
   let text: string | undefined
   let failed = false
-  try {
-    const r = await $.command.run({ command: 'model', args: id })
-    if (typeof r?.text === 'string') text = r.text
-  } catch (e) {
+  const row = await modelRow($)
+  if (row?.options.includes(id)) {
+    try {
+      const r = await $.config.set({ key: 'model', value: id })
+      if (r?.deny !== undefined) {
+        failed = true
+        text = String(r.deny)
+      }
+    } catch (e) {
+      failed = true
+      text = e instanceof Error ? e.message : String(e)
+    }
+  } else if (!confirmable && (await $.session.turns().catch(() => 1)) > 0) {
+    // `/model <id>` would open a dialog this terminal cannot answer
     failed = true
-    text = e instanceof Error ? e.message : String(e)
+    text = `Claude Code asks to confirm a model change mid-conversation, which this terminal cannot answer. ` +
+      `Pick one of ${(row?.options ?? ['opus', 'sonnet', 'haiku']).join(', ')}, or restart the chat to change model to ${id}.`
+  } else {
+    try {
+      const r = await $.command.run({ command: 'model', args: id })
+      if (typeof r?.text === 'string') text = r.text
+    } catch (e) {
+      failed = true
+      text = e instanceof Error ? e.message : String(e)
+    }
   }
   await reportModel($)
   let model: string | undefined
@@ -374,7 +406,7 @@ async function probeMode($: any): Promise<void> {
 
 function runCommand(
   $: any,
-  command: { type: string; text?: string; id?: string; value?: string; requestId?: string; answers?: Record<string, string> | null },
+  command: { type: string; text?: string; id?: string; value?: string; requestId?: string; answers?: Record<string, string> | null; confirmable?: boolean },
 ) {
   if (command.type === 'prompt' && command.text !== undefined) {
     void submitPrompt($, command.text)
@@ -394,7 +426,7 @@ function runCommand(
   } else if (command.type === 'probe_mode') {
     void probeMode($)
   } else if (command.type === 'set_model' && command.id !== undefined) {
-    void setModel($, command.id)
+    void setModel($, command.id, command.confirmable !== false)
   } else if ((command.type === 'set_effort' || command.type === 'set_fast') && command.value !== undefined) {
     const option = command.type === 'set_effort' ? 'effort' : 'fast'
     const value = command.value

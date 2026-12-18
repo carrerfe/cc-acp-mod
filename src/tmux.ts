@@ -63,6 +63,10 @@ export async function sendEnter(sessionId: string): Promise<void> {
   await tmux("send-keys", "-t", sessionName(sessionId), "Enter");
 }
 
+export async function sendEscape(sessionId: string): Promise<void> {
+  await tmux("send-keys", "-t", sessionName(sessionId), "Escape");
+}
+
 export async function hasSession(sessionId: string): Promise<boolean> {
   return tmux("has-session", "-t", `=${sessionName(sessionId)}`).then(
     () => true,
@@ -104,6 +108,8 @@ export const tmuxBackend: TerminalBackend = {
       stop: () => killSession(sessionId),
       release: async () => {},
       enter: () => sendEnter(sessionId),
+      confirmsDialogs: true,
+      escape: () => sendEscape(sessionId),
       shiftTab: () => pressShiftTab(sessionId),
       ctrlB: () => pressCtrlB(sessionId),
       typeCommand: (text) => typeCommand(sessionId, text),

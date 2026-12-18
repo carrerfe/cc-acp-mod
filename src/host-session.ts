@@ -213,8 +213,10 @@ export async function switchModel(
   id: string,
   changed: Promise<unknown>,
   enter: () => Promise<void>,
+  opts: { confirmable?: boolean; escape?: () => Promise<void>; idle?: () => boolean } = {},
 ): Promise<void> {
-  host.channel.send({ type: "set_model", id });
+  const confirmable = opts.confirmable !== false;
+  host.channel.send({ type: "set_model", id, confirmable });
   const deadline = Date.now() + SET_MODEL_TIMEOUT_MS;
   let done = false;
   let failure: unknown;
@@ -227,8 +229,14 @@ export async function switchModel(
   );
   while (!done && Date.now() < deadline) {
     await sleep(CONFIRM_AFTER_MS);
-    if (!done) await enter().catch(() => {});
+    if (!done && confirmable) await enter().catch(() => {});
   }
   if (failure) throw failure;
-  if (!done) throw new Error(`Model did not switch to ${id}`);
+  if (!done) {
+    // 173: a `/model` dialog left open would hold every later prompt and
+    // command behind it; Escape cancels it (never confirms), and only while
+    // no turn runs, where it could interrupt one
+    if (opts.idle?.() !== false) await opts.escape?.().catch(() => {});
+    throw new Error(`Model did not switch to ${id}`);
+  }
 }

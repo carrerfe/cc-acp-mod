@@ -17,6 +17,13 @@ export interface TerminalClaim {
   stop(): Promise<void>;
   release(): Promise<void>;
   enter(): Promise<void>;
+  /**
+   * 173: whether `enter()` can confirm `/model`'s mid-conversation dialog
+   * (false: the backend refuses to press Enter into a dialog it cannot see).
+   */
+  readonly confirmsDialogs?: boolean;
+  /** 173: dismiss an open dialog (a timed-out `/model` must not block the chat). */
+  escape?(): Promise<void>;
   shiftTab(): Promise<void>;
   /**
    * Claude Code's `task:background` (moves its in-flight foreground Bash

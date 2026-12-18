@@ -127,6 +127,9 @@ export class ExternalBackend implements TerminalBackend {
       },
       async release() { await invoke("release"); },
       async enter() { throw new Error("External backend cannot confirm an unidentified dialog"); },
+      confirmsDialogs: false,
+      // 173: Escape only dismisses (a dialog cancels, never confirms)
+      escape: () => write(Buffer.from("\x1b")),
       shiftTab: () => write(Buffer.from("\x1b[Z")),
       ctrlB: () => write(backgroundKeys().bytes),
       async typeCommand(text) {
