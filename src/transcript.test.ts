@@ -16,6 +16,8 @@ const synthetic = [
   // background task notification
   user("<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>",
     { origin: { kind: "task-notification", producer: "session-task", runId: "r1" } }),
+  // the same notification from an engine older than the origin field
+  user([{ type: "text", text: "<task-notification>\n<task-id>b2</task-id>\n<status>failed</status>\n</task-notification>" }]),
   // skill body injected by the engine
   user([{ type: "text", text: "Base directory for this skill: /tmp/skill" }], { isMeta: true }),
   // transcript-only record without the compaction flag
