@@ -17,6 +17,8 @@ export type Command =
   /** 166: `id` correlates the Mod's `steer_result`. */
   | { type: "steer"; text: string; id?: string }
   | { type: "set_model"; id: string }
+  /** 171: report the permission mode without typing anything into the TUI */
+  | { type: "probe_mode" }
   | { type: "set_effort"; value: string }
   | { type: "set_fast"; value: string }
   | { type: "question_answer"; requestId: string; answers: Record<string, string> | null };
@@ -62,6 +64,8 @@ export type ModEvent =
       suggestions?: unknown[];
     }
   | { type: "mode"; mode: string }
+  /** 171: the engine cannot read its mode; the Adapter falls back to the typed probe command */
+  | { type: "mode_probe_unavailable" }
   /**
    * 168: Claude Code's permission hook gave up (its 275 s window ran out or the
    * hook process went away); the request can no longer be answered.

@@ -14,6 +14,7 @@ const hostModes = () => {
 
 function harness(startupStatus?: () => Promise<{ state: string; startupIssue?: string }>,
                  requestPermission?: ConstructorParameters<typeof CcAcpAgent>[0]["requestPermission"]) {
+  const hooks: { onSend?: (c: Command) => void } = {};
   const sent: Command[] = [];
   const updates: unknown[] = [];
   const answers: string[] = [];
@@ -40,6 +41,7 @@ function harness(startupStatus?: () => Promise<{ state: string; startupIssue?: s
       channel: {
         send: (c) => {
           sent.push(c);
+          hooks.onSend?.(c);
         },
         close: async () => {},
         answerPermission: (_id, decision) => { answers.push(decision); },
@@ -48,7 +50,7 @@ function harness(startupStatus?: () => Promise<{ state: string; startupIssue?: s
   };
   const probeReports: string[] = [];
   const agent = new CcAcpAgent({ sessionUpdate: async (u) => void updates.push(u.update), requestPermission }, "0", launch);
-  return { agent, sent, updates, answers, probeReports, terminal, emit: (e: ModEvent) => emit(e) };
+  return { agent, sent, updates, answers, probeReports, terminal, hooks, emit: (e: ModEvent) => emit(e) };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -753,21 +755,36 @@ test("session/new reports the mode catalogue and current mode", async () => {
   expect(res.modes?.availableModes.map((m) => m.id)).toContain("plan");
 });
 
-test("session/set_mode probes the Mod after each Shift+Tab and emits current_mode_update", async () => {
+test("171 session/set_mode probes the Mod over the channel after each Shift+Tab: nothing typed", async () => {
+  const h = harness();
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  h.hooks.onSend = (c) => { if (c.type === "probe_mode") h.emit({ type: "mode", mode: h.probeReports.shift()! }); };
+  h.probeReports.push("acceptEdits", "plan");
+  await h.agent.setSessionMode({ sessionId, modeId: "plan" });
+  expect(h.terminal.typeCommand).not.toHaveBeenCalled();
+  expect(h.terminal.shiftTab).toHaveBeenCalledTimes(2);
+  expect(h.sent.filter((c) => c.type === "probe_mode")).toHaveLength(2);
+  expect(h.updates).toEqual([
+    { sessionUpdate: "current_mode_update", currentModeId: "acceptEdits" },
+    { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+  ]);
+});
+
+test("171 session/set_mode falls back to the typed probe when the engine cannot read its mode", async () => {
   const h = harness();
   const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
   const typed: string[] = [];
+  h.hooks.onSend = (c) => { if (c.type === "probe_mode") h.emit({ type: "mode_probe_unavailable" }); };
   h.terminal.typeCommand.mockImplementation(async (text) => {
     typed.push(text);
     h.emit({ type: "mode", mode: h.probeReports.shift()! });
   });
   h.probeReports.push("acceptEdits", "plan");
   await h.agent.setSessionMode({ sessionId, modeId: "plan" });
+  // first press: asked the mod, which declined, so the probe was typed; later presses type directly
+  expect(h.sent.filter((c) => c.type === "probe_mode")).toHaveLength(1);
   expect(typed).toEqual(["/cc-acp-probe-mode", "/cc-acp-probe-mode"]);
-  expect(h.updates).toEqual([
-    { sessionUpdate: "current_mode_update", currentModeId: "acceptEdits" },
-    { sessionUpdate: "current_mode_update", currentModeId: "plan" },
-  ]);
+  expect(h.updates.map((u) => (u as { currentModeId: string }).currentModeId)).toEqual(["acceptEdits", "plan"]);
 });
 
 test("session/set_mode rejects a mode that is not offered", async () => {

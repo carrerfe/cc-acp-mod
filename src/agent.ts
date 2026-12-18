@@ -63,6 +63,8 @@ type PromptOutcome = {
 
 interface Session {
   mcpProxy: McpProxy;
+  /** 171: the engine cannot read its mode, so mode probes are typed into the TUI */
+  typedModeProbe?: boolean;
   hold?: Hold;
   host: Awaited<ReturnType<HostLauncher>>;
   queue: QueuedPrompt[];
@@ -579,9 +581,14 @@ export class CcAcpAgent {
       waitForChange: async () => {
         await sleep(KEY_SETTLE_MS);
         const report = host.mode.waitForReport(MODE_REPORT_TIMEOUT_MS);
-        await host.terminal?.typeCommand(`/${MODE_PROBE_COMMAND}`);
+        // 171: ask the mod over the control channel: nothing is typed into the
+        // TUI or recorded in the transcript. Engines that cannot read their
+        // mode answer mode_probe_unavailable and get the typed probe instead.
+        const typed = session.typedModeProbe === true;
+        if (typed) await this.typeModeProbe(session);
+        else host.channel.send({ type: "probe_mode" });
         const mode = await report;
-        await sleep(PROBE_DRAIN_MS);
+        if (typed || session.typedModeProbe) await sleep(PROBE_DRAIN_MS);
         return mode;
       },
     });
@@ -844,10 +851,19 @@ export class CcAcpAgent {
     await session.attachments.cleanup();
   }
 
+  private async typeModeProbe(session: Session): Promise<void> {
+    await session.host.terminal?.typeCommand(`/${MODE_PROBE_COMMAND}`);
+  }
+
   private async onEvent(sessionId: string, event: ModEvent, mode: ModeTracker): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (session?.hold) this.armHoldCap(session);
-    if (event.type === "mode") {
+    if (event.type === "mode_probe_unavailable") {
+      if (session) {
+        session.typedModeProbe = true;
+        await this.typeModeProbe(session);
+      }
+    } else if (event.type === "mode") {
       if (mode.update(event.mode)) {
         await this.client.sessionUpdate({
           sessionId,
