@@ -40,6 +40,9 @@ type Entry = {
   cwd?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
+  isCompactSummary?: boolean;
+  isVisibleInTranscriptOnly?: boolean;
+  origin?: { kind?: string; name?: string };
   customTitle?: string;
   aiTitle?: string;
   message?: { content?: unknown };
@@ -65,6 +68,25 @@ function resultText(content: unknown): string {
   return content.map((c) => (c && typeof c === "object" && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("");
 }
 
+// 171: the live path never shows a user message the client did not send, so a
+// replay must show only those: human prompts and the ones the cc-acp mod
+// submitted for the client. Compaction summaries, task notifications, skill
+// bodies and other engine- or plugin-made records stay hidden.
+const MOD_PLUGIN = "cc-acp-mod";
+
+function isClientPrompt(entry: Entry): boolean {
+  if (entry.type !== "user" || entry.isMeta || entry.isSidechain) return false;
+  if (entry.isCompactSummary || entry.isVisibleInTranscriptOnly) return false;
+  const origin = entry.origin;
+  if (origin !== undefined && origin !== null) {
+    if (origin.kind === "plugin" ? origin.name !== MOD_PLUGIN : origin.kind !== "human") return false;
+  }
+  const content = entry.message?.content;
+  const first = typeof content === "string" ? content : blocksOf(content).find((b) => b.type === "text")?.text;
+  // engines older than the origin field: notifications are recognisable by their envelope
+  return !(typeof first === "string" && first.trimStart().startsWith("<task-notification>"));
+}
+
 export function replayUpdates(jsonl: string): Update[] {
   const updates: Update[] = [];
   const text = (sessionUpdate: "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk", value: string) =>
@@ -72,8 +94,10 @@ export function replayUpdates(jsonl: string): Update[] {
 
   for (const entry of entries(jsonl)) {
     if ((entry.type !== "user" && entry.type !== "assistant") || entry.isMeta || entry.isSidechain) continue;
+    const prompt = entry.type === "user" && isClientPrompt(entry);
     for (const block of blocksOf(entry.message?.content)) {
       if (block.type === "text" && typeof block.text === "string") {
+        if (entry.type === "user" && !prompt) continue;
         const visible = entry.type === "user" ? block.text.replace(HIDDEN_MARKERS, "").trim() : block.text;
         if (visible) text(entry.type === "user" ? "user_message_chunk" : "agent_message_chunk", visible);
       } else if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
@@ -128,7 +152,7 @@ export function summariseTranscript(jsonl: string): { cwd?: string; title?: stri
     if (!cwd && typeof entry.cwd === "string") cwd = entry.cwd;
     if (entry.type === "custom-title" && entry.customTitle) named = entry.customTitle;
     else if (entry.type === "ai-title" && entry.aiTitle && !named) named = entry.aiTitle;
-    else if (!firstPrompt && entry.type === "user" && !entry.isMeta && !entry.isSidechain) firstPrompt = firstUserText(entry.message?.content);
+    else if (!firstPrompt && isClientPrompt(entry)) firstPrompt = firstUserText(entry.message?.content);
   }
   const title = named ?? firstPrompt?.replace(/\s+/g, " ").slice(0, 100);
   return { cwd, title };

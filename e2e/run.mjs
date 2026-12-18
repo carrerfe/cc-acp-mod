@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -232,6 +232,55 @@ if (process.argv.includes("--cancel-only")) {
     await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
     sessionId = (await client.request("session/new", { cwd, mcpServers: [] }, 120_000)).sessionId;
     await step("167 cancel settles within 3 s and the host takes the next prompt", () => checkCancel(client, sessionId));
+    await client.request("session/close", { sessionId }).catch(() => {});
+    sessionId = undefined;
+  } finally {
+    await client.stop();
+    if (sessionId) await run("tmux", ["-L", "cc-acp", "kill-session", "-t", `cc-acp-${sessionId}`]).catch(() => {});
+  }
+  process.exit(results.every((r) => r.ok) ? 0 : 1);
+}
+
+// 171: set_mode reaches the target through the control-channel probe, with no
+// /cc-acp-probe-mode typed into the TUI or written to the transcript
+async function checkSetMode(client, sessionId, initial) {
+  const start = initial.modes.currentModeId;
+  const target = initial.modes.availableModes.map((m) => m.id).find((m) => m !== start);
+  for (const modeId of [target, start]) {
+    client.updates.length = 0;
+    await client.request("session/set_mode", { sessionId, modeId }, 60_000);
+    assert(client.updates.some((u) => u.sessionUpdate === "current_mode_update" && u.currentModeId === modeId), `no current_mode_update for ${modeId}`);
+  }
+  // one tiny turn so the transcript is written
+  const r = await client.request("session/prompt", { sessionId, prompt: say("Reply with exactly the word PONG.") }, TURN_TIMEOUT_MS);
+  assert(r.stopReason === "end_turn", `stopReason ${r.stopReason}`);
+  const root = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "projects");
+  let transcript;
+  for (const dir of await readdir(root)) {
+    const f = join(root, dir, `${sessionId}.jsonl`);
+    if (existsSync(f)) transcript = f;
+  }
+  assert(transcript, "session transcript not found");
+  const text = await readFile(transcript, "utf8");
+  assert(!text.includes("cc-acp-probe-mode"), "the mode probe was typed into the session (found in its transcript)");
+}
+
+if (process.argv.includes("--set-mode-only")) {
+  const run = promisify(execFile);
+  const auth = JSON.parse((await run("claude", ["auth", "status", "--json"])).stdout);
+  assert(auth.loggedIn && auth.apiProvider === "firstParty" && auth.subscriptionType && !auth.apiKeySource, "subscription route not verified");
+  const cwd = await mkdtemp(join(tmpdir(), "cc-acp-mode-"));
+  await mkdir(join(cwd, ".claude"));
+  await writeFile(join(cwd, ".claude/settings.json"), JSON.stringify({
+    permissions: { defaultMode: "default", disableBypassPermissionsMode: "disable" },
+  }));
+  const client = new AdapterClient();
+  let sessionId;
+  try {
+    await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const initial = await client.request("session/new", { cwd, mcpServers: [] }, 120_000);
+    sessionId = initial.sessionId;
+    await step("171 set_mode over the control channel: mode reached, nothing typed", () => checkSetMode(client, sessionId, initial));
     await client.request("session/close", { sessionId }).catch(() => {});
     sessionId = undefined;
   } finally {

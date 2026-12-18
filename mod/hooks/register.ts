@@ -35,6 +35,7 @@ type Event =
   | { type: 'ask_question'; requestId: string; questions: unknown[] }
   | { type: 'permission_request'; requestId: string; tool: string; input: Record<string, unknown>; toolUseId?: string; suggestions?: unknown[] }
   | { type: 'mode'; mode: string }
+  | { type: 'mode_probe_unavailable' }
 
 const conn = { plugin: 'cc-acp-mod', key: 'conn' } as const
 
@@ -359,6 +360,18 @@ async function submitPrompt($: any, text: string) {
   )
 }
 
+// 171: report the mode straight from the engine state: unlike the typed
+// probe command, this leaves no slash command in the TUI or the transcript
+async function probeMode($: any): Promise<void> {
+  const current = await $.state.get({ plugin: 'engine', key: 'mode' }).catch(() => undefined)
+  if (typeof current?.value !== 'string') {
+    emit($, { type: 'mode_probe_unavailable' })
+    return
+  }
+  probing = true
+  reportMode($, { permission_mode: current.value })
+}
+
 function runCommand(
   $: any,
   command: { type: string; text?: string; id?: string; value?: string; requestId?: string; answers?: Record<string, string> | null },
@@ -378,6 +391,8 @@ function runCommand(
     // call rejects, the turn runs on, and the adapter's cancel watchdog stops
     // the whole host after its grace period.
     if (activeTurnId !== undefined) void $.turn.abort({ turnId: activeTurnId }).catch(() => {})
+  } else if (command.type === 'probe_mode') {
+    void probeMode($)
   } else if (command.type === 'set_model' && command.id !== undefined) {
     void setModel($, command.id)
   } else if ((command.type === 'set_effort' || command.type === 'set_fast') && command.value !== undefined) {
