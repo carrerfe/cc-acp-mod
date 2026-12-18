@@ -998,18 +998,36 @@ describe("background subagent hold", () => {
 });
 
 
-function modelHarness() {
+function modelHarness(terminal?: Record<string, unknown>) {
   const sent: Command[] = [];
   const updates: any[] = [];
   const emits = new Map<string, (e: ModEvent) => void>();
   const launch: HostLauncher = async ({ sessionId, onEvent }) => {
     emits.set(sessionId, (e) => onEvent(e, new ModeTracker("default")));
-    return { sessionId, ...hostModes(), channel: { send: (c) => void sent.push(c), close: async () => {} } };
+    return { sessionId, ...hostModes(), channel: { send: (c) => void sent.push(c), close: async () => {} },
+      ...(terminal ? { terminal: terminal as any } : {}) };
   };
   const agent = new CcAcpAgent({ sessionUpdate: async (p) => void updates.push(p.update) }, "0", launch);
   return { agent, sent, updates, emits };
 }
 const modelValues = (opts: any) => opts.find((o: any) => o.id === "model").options.map((o: any) => o.value);
+
+test("173: on a terminal that cannot confirm dialogs, the Mod's refusal reaches the client fast, no Enter pressed", async () => {
+  const enter = vi.fn(async () => { throw new Error("External backend cannot confirm an unidentified dialog"); });
+  const h = modelHarness({ running: true, confirmsDialogs: false, enter, escape: vi.fn(async () => {}),
+    start: async () => {}, stop: async () => {}, release: async () => {}, shiftTab: async () => {}, typeCommand: async () => {} });
+  const { sessionId } = await h.agent.newSession({ cwd: "/", mcpServers: [] });
+  const emit = h.emits.get(sessionId)!;
+  emit({ type: "model_changed", id: "claude-haiku-5-5" });
+  await tick();
+  const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "claude-opus-5-5" });
+  await tick();
+  expect(h.sent).toEqual([{ type: "set_model", id: "claude-opus-5-5", confirmable: false }]);
+  emit({ type: "model_set_result", id: "claude-opus-5-5", model: "claude-haiku-5-5", failed: true,
+    text: "Claude Code asks to confirm a model change mid-conversation, which this terminal cannot answer. Pick one of opus, sonnet, or restart the chat to change model to claude-opus-5-5." });
+  await expect(p).rejects.toThrow(/still claude-haiku-5-5.*restart the chat to change model/);
+  expect(enter).not.toHaveBeenCalled();
+});
 
 test("132: an unlisted full model id is switched via /model, confirmed, listed and remembered", async () => {
   const h = modelHarness();
@@ -1019,7 +1037,7 @@ test("132: an unlisted full model id is switched via /model, confirmed, listed a
   await tick();
   const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "claude-sonnet-5-5" });
   await tick();
-  expect(h.sent).toEqual([{ type: "set_model", id: "claude-sonnet-5-5" }]);
+  expect(h.sent).toEqual([{ type: "set_model", id: "claude-sonnet-5-5", confirmable: true }]);
   emit({ type: "model_changed", id: "claude-sonnet-5-5" });
   emit({ type: "model_set_result", id: "claude-sonnet-5-5", model: "claude-sonnet-5-5" });
   const res = await p;
@@ -1086,7 +1104,7 @@ test("132: a listed model Claude Code rejects is not reported as switched (revie
     const p = h.agent.setSessionConfigOption({ sessionId, configId: "model", value: "sonnet" });
     const settled = p.then(() => "ok", (e: Error) => e.message);
     await vi.advanceTimersByTimeAsync(10);
-    expect(h.sent).toEqual([{ type: "set_model", id: "sonnet" }]);
+    expect(h.sent).toEqual([{ type: "set_model", id: "sonnet", confirmable: true }]);
     emit({ type: "model_set_result", id: "sonnet", model: "claude-opus-5-5",
       text: "Model 'sonnet' is not available on your plan", failed: true });
     await vi.advanceTimersByTimeAsync(1_500);

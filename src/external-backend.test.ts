@@ -73,3 +73,17 @@ test("reclaim keeps the relay URL but binds MCP routes to the new generation", a
     params: { generation: 2, names: ["alpha", "beta"] },
   });
 });
+
+test("173: Escape writes only ESC; the backend still refuses Enter and says it cannot confirm dialogs", async () => {
+  const backend = new ExternalBackend(path, provider.owner);
+  const claim = await backend.claim("session");
+  await claim.start({ cwd: dir, argv: ["claude"], env: { HOME: dir } });
+  expect(claim.confirmsDialogs).toBe(false);
+  await expect(claim.enter()).rejects.toThrow("cannot confirm");
+  await claim.escape!();
+  const writes = provider.calls.filter(({ method }) => method === "host/write").map(({ params }) =>
+    Buffer.from(String(params.data), "base64").toString());
+  expect(writes).toEqual(["\x1b"]);
+  await claim.stop();
+  await claim.release();
+});

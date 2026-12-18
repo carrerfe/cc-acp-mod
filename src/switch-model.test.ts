@@ -28,7 +28,7 @@ test("sends set_model and resolves once the Mod reports the change", async () =>
   let report!: () => void;
   const changed = new Promise<void>((r) => (report = r));
   const pending = switchModel(host, "opus", changed, enter);
-  expect(send).toHaveBeenCalledWith({ type: "set_model", id: "opus" });
+  expect(send).toHaveBeenCalledWith({ type: "set_model", id: "opus", confirmable: true });
   await vi.advanceTimersByTimeAsync(2_000);
   report();
   await vi.advanceTimersByTimeAsync(1_000);
@@ -79,4 +79,38 @@ test("132: a rejected change stops pressing Enter and rethrows the Mod's reason"
   const presses = enters.calls.length;
   await vi.advanceTimersByTimeAsync(5_000);
   expect(enters.calls.length).toBe(presses);
+});
+
+test("173: a backend that cannot confirm dialogs never gets Enter, and the Mod is told", async () => {
+  const { host, send } = makeHost();
+  let report!: () => void;
+  const changed = new Promise<void>((r) => (report = r));
+  const pending = switchModel(host, "opus", changed, enter, { confirmable: false });
+  expect(send).toHaveBeenCalledWith({ type: "set_model", id: "opus", confirmable: false });
+  await vi.advanceTimersByTimeAsync(3_000);
+  report();
+  await vi.advanceTimersByTimeAsync(1_000);
+  await pending;
+  expect(enters.calls).toEqual([]);
+});
+
+test("173: a timed-out switch dismisses the dialog with Escape so the chat is not left blocked", async () => {
+  const { host } = makeHost();
+  const escape = vi.fn(async () => {});
+  const pending = switchModel(host, "claude-opus-5-5", new Promise(() => {}), enter, { confirmable: false, escape, idle: () => true });
+  const assertion = expect(pending).rejects.toThrow("Model did not switch to claude-opus-5-5");
+  await vi.advanceTimersByTimeAsync(31_000);
+  await assertion;
+  expect(escape).toHaveBeenCalledTimes(1);
+  expect(enters.calls).toEqual([]);
+});
+
+test("173: no Escape on timeout while a turn runs (it would interrupt the turn)", async () => {
+  const { host } = makeHost();
+  const escape = vi.fn(async () => {});
+  const pending = switchModel(host, "opus", new Promise(() => {}), enter, { escape, idle: () => false });
+  const assertion = expect(pending).rejects.toThrow("Model did not switch to opus");
+  await vi.advanceTimersByTimeAsync(31_000);
+  await assertion;
+  expect(escape).not.toHaveBeenCalled();
 });
